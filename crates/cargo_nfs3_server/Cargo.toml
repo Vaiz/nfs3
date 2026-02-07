@@ -24,6 +24,7 @@ tracing-subscriber = { workspace = true, features = ["tracing-log"] }
 intaglio = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"], default-features = false }
 bytes = { workspace = true }
+moka = { version = "0.12.13", features = ["future"] }
 
 [lints]
 workspace = true

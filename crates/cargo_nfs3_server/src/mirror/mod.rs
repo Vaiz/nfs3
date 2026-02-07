@@ -4,6 +4,7 @@
 )]
 
 mod directory_cursor;
+mod file_cache;
 mod iterator;
 mod iterator_cache;
 mod symbols_cache;
@@ -11,9 +12,11 @@ mod symbols_cache;
 use std::future::ready;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use directory_cursor::DirectoryCursor;
+use file_cache::FileCache;
 use iterator::CachedIterator;
 use iterator_cache::IteratorCache;
 use nfs3_server::fs_util::{metadata_to_fattr3, path_setattr};
@@ -26,8 +29,7 @@ use nfs3_server::vfs::{
     VFSCapabilities,
 };
 use symbols_cache::SymbolsCache;
-use tokio::fs::{DirBuilder, File};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
+use tokio::fs::DirBuilder;
 use tracing::debug;
 
 use crate::string_ext::{FromOsString, IntoOsString};
@@ -37,17 +39,20 @@ pub struct Fs {
     root: PathBuf,
     cache: SymbolsCache,
     iterator_cache: Arc<IteratorCache>,
+    file_cache: FileCache,
 }
 
 impl Fs {
     pub fn new(root: impl AsRef<Path>) -> Self {
         let root = root.as_ref().to_path_buf();
         let cache = SymbolsCache::new(root.clone());
+        let file_cache = FileCache::new(Duration::from_secs(300), 1000);
 
         Self {
             root,
             cache,
             iterator_cache: IteratorCache::new(),
+            file_cache,
         }
     }
 
@@ -56,26 +61,20 @@ impl Fs {
         Ok(self.root.join(relative_path))
     }
 
-    async fn read(
-        &self,
-        path: PathBuf,
-        start: u64,
-        count: u32,
-    ) -> std::io::Result<(Vec<u8>, bool)> {
-        let mut f = File::open(&path).await?;
-        let len = f.metadata().await?.len();
-        if start >= len || count == 0 {
-            return Ok((Vec::new(), start >= len));
-        }
+    async fn read(&self, path: &Path, start: u64, count: u32) -> std::io::Result<(Vec<u8>, bool)> {
+        self.file_cache
+            .get_for_read(path)
+            .await?
+            .read(start, count)
+            .await
+    }
 
-        let count = u64::from(count).min(len - start);
-        f.seek(SeekFrom::Start(start)).await?;
-
-        let mut reader = f.take(count);
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf).await?;
-
-        Ok((buf, reader.limit() > 0 || start + count == len))
+    async fn write(&self, path: &Path, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.file_cache
+            .get_for_write(path)
+            .await?
+            .write(offset, data)
+            .await
     }
 
     async fn get_or_create_iterator(
@@ -145,7 +144,7 @@ impl NfsReadFileSystem for Fs {
         count: u32,
     ) -> Result<(Bytes, bool), nfsstat3> {
         let path = self.path(*id)?;
-        let (data, eof) = self.read(path, offset, count).await.map_err(map_io_error)?;
+        let (data, eof) = self.read(&path, offset, count).await.map_err(map_io_error)?;
         Ok((data.into(), eof))
     }
 
@@ -229,19 +228,9 @@ impl NfsFileSystem for Fs {
             return Err(nfsstat3::NFS3ERR_INVAL);
         }
 
-        async {
-            let mut file = tokio::fs::OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .await?;
-            file.seek(SeekFrom::Start(offset)).await?;
-            file.write_all(&data).await?;
-            // Surface pending Tokio write errors before syncing to stable storage.
-            file.flush().await?;
-            file.sync_all().await
-        }
-        .await
-        .map_err(map_io_error)?;
+        self.write(&path, offset, &data)
+            .await
+            .map_err(map_io_error)?;
 
         let attr = self.getattr(id).await?;
         Ok((attr, stable_how::FILE_SYNC))
@@ -343,6 +332,8 @@ impl NfsFileSystem for Fs {
         let dir_path = self.path(*dirid)?;
         let file_path = dir_path.join(filename.as_os_str());
 
+        self.file_cache.invalidate(&file_path).await;
+
         // Check if it's a file or directory
         async {
             let metadata = tokio::fs::symlink_metadata(&file_path).await?;
@@ -403,12 +394,16 @@ impl NfsFileSystem for Fs {
             }
         }
 
+        // Invalidate file cache entries
+        self.file_cache.invalidate(&from_path).await;
+        self.file_cache.invalidate(&to_path).await;
+
         // Perform the rename
         tokio::fs::rename(&from_path, &to_path)
             .await
             .map_err(map_io_error)?;
 
-        // Invalidate cache entries
+        // Invalidate symbol cache entries
         let _ = self
             .cache
             .lookup_by_id(*from_dirid, from_filename.as_os_str(), false);
