@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nfs3_server::nfs3_types::nfs3::nfsstat3;
@@ -125,16 +125,17 @@ impl CachedFile {
 
             let len = file.metadata().await?.len();
             if offset >= len || count == 0 {
-                return Ok((Vec::new(), u64::from(count) >= len));
+                return Ok((Vec::new(), offset >= len));
             }
 
             let count = u64::from(count).min(len - offset);
             file.seek(SeekFrom::Start(offset)).await?;
 
-            let mut buf = vec![0; usize::try_from(count).unwrap_or(0)];
-            file.read_exact(&mut buf).await?;
+            let mut reader = file.take(count);
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf).await?;
 
-            Ok((buf, offset + count >= len))
+            Ok((buf, reader.limit() > 0 || offset + count == len))
         }
         .await
         .map_err(|e: std::io::Error| {
@@ -196,5 +197,10 @@ impl CachedFile {
 
     pub async fn flush(&self) -> std::io::Result<()> {
         self.handle.write().await.flush().await
+    }
+
+    /// Returns a reference to the file path.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 }
