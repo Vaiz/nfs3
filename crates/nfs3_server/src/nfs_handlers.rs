@@ -894,7 +894,10 @@ where
         }
     };
 
-    let result = context.vfs.mkdir(&dirid, &args.where_.name).await;
+    let result = context
+        .vfs
+        .mkdir(&dirid, &args.where_.name, args.attributes)
+        .await;
     let after = nfs_option_from_result(context.vfs.getattr(&dirid).await);
     let dir_wcc = wcc_data { before, after };
 

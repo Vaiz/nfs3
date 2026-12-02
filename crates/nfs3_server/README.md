@@ -54,6 +54,10 @@ a service. The interface generally not difficult to implement; demanding mainly
 the ability to associate every file system object (directory/file) with a 64-bit
 ID. Directory listing can be a bit complicated due to the pagination requirements.
 
+Writable backends receive the client's requested `sattr3` as the final argument
+to `NfsFileSystem::mkdir`. Apply supported attributes at creation, ignore the
+requested size, and return the new directory's resulting attributes.
+
 Incoming RPC records are limited to 256 fragments, including empty and final
 fragments. Exceeding this fixed limit closes the connection.
 

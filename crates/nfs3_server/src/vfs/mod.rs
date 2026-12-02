@@ -270,13 +270,15 @@ pub trait NfsFileSystem: NfsReadFileSystem {
         createverf: createverf3,
     ) -> impl Future<Output = Result<Self::Handle, nfsstat3>> + Send;
 
-    /// Makes a directory with the following attributes.
-    /// If not supported dur to readonly file system
-    /// this should return `Err(nfsstat3::NFS3ERR_ROFS)`
+    /// Creates a directory and applies the requested attributes supported by the backend.
+    ///
+    /// Ignore `attr.size`, and return the new directory's attributes after creation.
+    /// Read-only file systems should return `Err(nfsstat3::NFS3ERR_ROFS)`.
     fn mkdir(
         &self,
         dirid: &Self::Handle,
         dirname: &filename3<'_>,
+        attr: sattr3,
     ) -> impl Future<Output = Result<(Self::Handle, fattr3), nfsstat3>> + Send;
 
     /// Removes a file.

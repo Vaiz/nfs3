@@ -22,7 +22,8 @@ use bytes::Bytes;
 use intaglio::Symbol;
 use intaglio::osstr::SymbolTable;
 use nfs3_server::fs_util::{
-    exists_no_traverse, fattr3_differ, file_setattr, metadata_to_fattr3, path_setattr,
+    create_dir_with_attrs, exists_no_traverse, fattr3_differ, file_setattr, metadata_to_fattr3,
+    path_setattr,
 };
 use nfs3_server::nfs3_types::nfs3::{
     cookie3, createverf3, fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, sattr3,
@@ -296,8 +297,8 @@ pub struct MirrorFs {
 
 /// Enumeration for the `create_fs_object` method
 enum CreateFSObject<'a> {
-    /// Creates a directory
-    Directory,
+    /// Creates a directory with a set of attributes
+    Directory(sattr3),
     /// Creates a file with a set of attributes
     File(sattr3),
     /// Creates an exclusive file with a set of attributes
@@ -328,12 +329,12 @@ impl MirrorFs {
         path.push(&objectname_osstr);
 
         match object {
-            CreateFSObject::Directory => {
+            CreateFSObject::Directory(attr) => {
                 debug!("mkdir {:?}", path);
                 if exists_no_traverse(&path) {
                     return Err(nfsstat3::NFS3ERR_EXIST);
                 }
-                tokio::fs::create_dir(&path)
+                create_dir_with_attrs(&path, attr)
                     .await
                     .map_err(|_io_error| nfsstat3::NFS3ERR_IO)?;
             }
@@ -725,8 +726,9 @@ impl NfsFileSystem for MirrorFs {
         &self,
         dirid: &Self::Handle,
         dirname: &filename3<'_>,
+        attr: sattr3,
     ) -> Result<(Self::Handle, fattr3), nfsstat3> {
-        self.create_fs_object(dirid.as_u64(), dirname, &CreateFSObject::Directory)
+        self.create_fs_object(dirid.as_u64(), dirname, &CreateFSObject::Directory(attr))
             .await
             .map(|(id, attr)| (FileHandleU64::new(id), attr))
     }

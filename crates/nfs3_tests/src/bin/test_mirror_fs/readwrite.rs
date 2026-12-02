@@ -21,7 +21,7 @@ use crate::fs_util::assert_attributes_match;
 // Write Operations:
 //  1. WRITE        - tested in write_to_file(), write_with_offset()
 //  2. CREATE       - tested in create_new_file(), create_exclusive()
-//  3. MKDIR        - tested in mkdir_new_directory(), mkdir_nested()
+//  3. MKDIR        - tested in mkdir_new_directory(), mkdir_with_attributes(), mkdir_nested()
 //  4. REMOVE       - tested in remove_file()
 //  5. RMDIR        - tested in rmdir_directory()
 //  6. RENAME       - tested in rename_file(), rename_directory()
@@ -200,6 +200,55 @@ pub async fn mkdir_new_directory(ctx: &mut TestContext, subdir: PathBuf, subdir_
     let attrs = resok.obj_attributes.unwrap();
     assert_attributes_match(&attrs, &dir_path, ftype3::NF3DIR)
         .expect("created directory attributes do not match filesystem");
+}
+
+#[cfg(unix)]
+pub async fn mkdir_with_attributes(ctx: &mut TestContext, subdir: PathBuf, subdir_fh: nfs_fh3) {
+    use std::os::unix::fs::PermissionsExt;
+
+    use nfs3_client::nfs3_types::nfs3::{nfstime3, set_atime, set_mtime};
+
+    const NEW_DIR: &str = "private_directory";
+    let atime = nfstime3 {
+        seconds: 1_600_000_000,
+        nseconds: 0,
+    };
+    let mtime = nfstime3 {
+        seconds: 1_700_000_000,
+        nseconds: 0,
+    };
+    let mkdir = ctx
+        .client
+        .mkdir(&MKDIR3args {
+            where_: diropargs3 {
+                dir: subdir_fh,
+                name: NEW_DIR.as_bytes().into(),
+            },
+            attributes: sattr3 {
+                mode: set_mode3::Some(0o700),
+                size: set_size3::Some(12345),
+                atime: set_atime::SET_TO_CLIENT_TIME(atime),
+                mtime: set_mtime::SET_TO_CLIENT_TIME(mtime),
+                ..Default::default()
+            },
+        })
+        .await
+        .expect("mkdir call failed")
+        .unwrap();
+
+    let metadata = fs::metadata(subdir.join(NEW_DIR)).expect("failed to stat new directory");
+    assert!(metadata.is_dir());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+
+    let reported = mkdir.obj_attributes.unwrap();
+    let stored = ctx.just_getattr(&mkdir.obj.unwrap()).await.unwrap();
+    for attrs in [reported, stored] {
+        assert_eq!(attrs.type_, ftype3::NF3DIR);
+        assert_eq!(attrs.mode, 0o700);
+        assert_eq!(attrs.size, metadata.len());
+        assert_eq!(attrs.atime, atime);
+        assert_eq!(attrs.mtime, mtime);
+    }
 }
 
 pub async fn mkdir_nested(ctx: &mut TestContext, subdir: PathBuf, subdir_fh: nfs_fh3) {

@@ -15,7 +15,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use iterator::MirrorFsIterator;
 use iterator_cache::{IteratorCache, IteratorCacheCleaner};
-use nfs3_server::fs_util::metadata_to_fattr3;
+use nfs3_server::fs_util::{create_dir_with_attrs, metadata_to_fattr3};
 use nfs3_server::nfs3_types::nfs3::{
     createverf3, fattr3, filename3, nfspath3, nfsstat3, sattr3, set_gid3, set_mode3, set_size3,
     set_uid3, stable_how,
@@ -342,12 +342,12 @@ impl NfsFileSystem for Fs {
         &self,
         dirid: &Self::Handle,
         dirname: &filename3<'_>,
+        attr: sattr3,
     ) -> Result<(Self::Handle, fattr3), nfsstat3> {
         let dir_path = self.path(*dirid)?;
         let new_dir_path = dir_path.join(dirname.as_os_str());
 
-        // Create the directory
-        tokio::fs::create_dir(&new_dir_path)
+        create_dir_with_attrs(&new_dir_path, &attr)
             .await
             .map_err(map_io_error)?;
 

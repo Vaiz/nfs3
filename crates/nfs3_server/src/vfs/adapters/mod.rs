@@ -153,6 +153,7 @@ where
         &self,
         _dirid: &Self::Handle,
         _dirname: &filename3<'_>,
+        _attr: sattr3,
     ) -> impl Future<Output = Result<(Self::Handle, fattr3), nfsstat3>> + Send {
         ready(Err(nfsstat3::NFS3ERR_ROFS))
     }

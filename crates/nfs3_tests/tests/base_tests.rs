@@ -449,10 +449,57 @@ async fn test_mkdir() -> Result<(), anyhow::Error> {
         .unwrap();
 
     tracing::info!("{mkdir:?}");
+    assert_eq!(mkdir.obj_attributes.unwrap().mode, 0o777);
 
     // Additional check to verify the directory was created
     let lookup = client.just_lookup(&root, "new_dir").await.unwrap();
     assert_eq!(lookup, mkdir.obj.unwrap());
+
+    client.shutdown().await
+}
+
+#[tokio::test]
+async fn test_mkdir_with_attributes() -> Result<(), anyhow::Error> {
+    let mut client = TestContext::setup().await;
+    let root = client.root_dir().clone();
+    let atime = nfstime3 {
+        seconds: 1_600_000_000,
+        nseconds: 123,
+    };
+    let mtime = nfstime3 {
+        seconds: 1_700_000_000,
+        nseconds: 456,
+    };
+
+    let mkdir = client
+        .mkdir(&MKDIR3args {
+            where_: diropargs3 {
+                dir: root,
+                name: b"private_dir".as_slice().into(),
+            },
+            attributes: sattr3 {
+                mode: set_mode3::Some(0o700),
+                uid: set_uid3::Some(1234),
+                gid: set_gid3::Some(2345),
+                size: set_size3::Some(12345),
+                atime: set_atime::SET_TO_CLIENT_TIME(atime),
+                mtime: set_mtime::SET_TO_CLIENT_TIME(mtime),
+            },
+        })
+        .await?
+        .unwrap();
+
+    let reported = mkdir.obj_attributes.unwrap();
+    let stored = client.just_getattr(&mkdir.obj.unwrap()).await.unwrap();
+    for attrs in [reported, stored] {
+        assert_eq!(attrs.type_, ftype3::NF3DIR);
+        assert_eq!(attrs.mode, 0o700);
+        assert_eq!(attrs.uid, 1234);
+        assert_eq!(attrs.gid, 2345);
+        assert_eq!(attrs.size, 0);
+        assert_eq!(attrs.atime, atime);
+        assert_eq!(attrs.mtime, mtime);
+    }
 
     client.shutdown().await
 }
