@@ -1,7 +1,7 @@
 //! Filesystem utilities.
 //!
-//! This module is deprecated. Implement your own filesystem utilities tailored to
-//! your filesystem's metadata and attribute-handling requirements instead.
+//! This module is deprecated. Please provide your own filesystem helpers to match
+//! your backend's metadata and attribute semantics.
 
 pub(crate) mod metadata_ext;
 
