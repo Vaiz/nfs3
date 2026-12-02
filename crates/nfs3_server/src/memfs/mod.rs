@@ -217,8 +217,15 @@ impl Entry {
         Self::File(File::new(name, parent, content, verf))
     }
 
-    fn new_dir(name: filename3<'static>, id: FileHandleU64, parent: FileHandleU64) -> Self {
-        Self::Dir(Dir::new(name, id, parent))
+    fn new_dir(
+        name: filename3<'static>,
+        id: FileHandleU64,
+        parent: FileHandleU64,
+        attr: &sattr3,
+    ) -> Self {
+        let mut dir = Self::Dir(Dir::new(name, id, parent));
+        dir.set_attr(attr);
+        dir
     }
 
     const fn as_dir(&self) -> Result<&Dir, nfsstat3> {
@@ -618,8 +625,7 @@ impl MemFs {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .into();
 
-        let mut dir = Entry::new_dir(dirname, newid, dirid);
-        dir.set_attr(attr);
+        let dir = Entry::new_dir(dirname, newid, dirid, attr);
         let attr = dir.attr().clone();
 
         self.fs
