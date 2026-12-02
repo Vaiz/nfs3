@@ -1,4 +1,8 @@
 #![expect(
+    deprecated,
+    reason = "This legacy example retains the deprecated filesystem utilities"
+)]
+#![expect(
     clippy::unwrap_used,
     reason = "For the sake of the example, assume the in-memory path index is consistent"
 )]

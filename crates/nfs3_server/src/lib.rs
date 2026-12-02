@@ -13,6 +13,7 @@ mod tests;
 
 #[cfg(feature = "fs_util")]
 #[cfg_attr(docsrs, doc(cfg(feature = "fs_util")))]
+#[deprecated(note = "Implement your own filesystem utilities instead of using this module")]
 pub mod fs_util;
 
 pub mod tcp;

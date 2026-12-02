@@ -1,3 +1,8 @@
+#![expect(
+    deprecated,
+    reason = "The existing mirror backend retains the legacy filesystem utilities"
+)]
+
 mod iterator;
 mod iterator_cache;
 mod symbols_cache;

@@ -1,3 +1,8 @@
+//! Filesystem utilities.
+//!
+//! This module is deprecated. Implement your own filesystem utilities tailored to
+//! your filesystem's metadata and attribute-handling requirements instead.
+
 pub(crate) mod metadata_ext;
 
 use std::fs::Metadata;
