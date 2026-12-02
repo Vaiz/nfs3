@@ -270,10 +270,12 @@ pub trait NfsFileSystem: NfsReadFileSystem {
         createverf: createverf3,
     ) -> impl Future<Output = Result<Self::Handle, nfsstat3>> + Send;
 
-    /// Creates a directory and applies the requested attributes supported by the backend.
+    /// Creates a directory with the given attributes.
     ///
-    /// Ignore `attr.size`, and return the new directory's attributes after creation.
-    /// Read-only file systems should return `Err(nfsstat3::NFS3ERR_ROFS)`.
+    /// Applies the attributes the backend supports, except `attr.size`.
+    /// Returns the new directory's handle and resulting attributes.
+    ///
+    /// Returns `NFS3ERR_ROFS` if the file system is read-only.
     fn mkdir(
         &self,
         dirid: &Self::Handle,
