@@ -274,8 +274,6 @@ pub trait NfsFileSystem: NfsReadFileSystem {
     ///
     /// Returns the new directory's handle and resulting attributes.
     /// Returns `NFS3ERR_ROFS` if the file system is read-only.
-    ///
-    /// See [RFC 1813, section 3.3.9](https://www.rfc-editor.org/rfc/rfc1813#section-3.3.9).
     fn mkdir(
         &self,
         dirid: &Self::Handle,
