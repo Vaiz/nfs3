@@ -155,6 +155,8 @@ async fn run_readwrite_tests() {
     println!();
     println!("  Directory Creation");
     test!(ctx, readwrite::mkdir_new_directory);
+    #[cfg(unix)]
+    test!(ctx, readwrite::mkdir_with_attributes);
     test!(ctx, readwrite::mkdir_nested);
 
     println!();

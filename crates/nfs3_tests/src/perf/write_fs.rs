@@ -106,6 +106,7 @@ impl NfsFileSystem for WriteFs {
         &self,
         _dirid: &FileHandleU64,
         _dirname: &filename3<'_>,
+        _attr: sattr3,
     ) -> Result<(FileHandleU64, fattr3), nfsstat3> {
         Err(nfsstat3::NFS3ERR_ROFS)
     }

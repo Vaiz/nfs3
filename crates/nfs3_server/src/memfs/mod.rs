@@ -217,8 +217,15 @@ impl Entry {
         Self::File(File::new(name, parent, content, verf))
     }
 
-    fn new_dir(name: filename3<'static>, id: FileHandleU64, parent: FileHandleU64) -> Self {
-        Self::Dir(Dir::new(name, id, parent))
+    fn new_dir(
+        name: filename3<'static>,
+        id: FileHandleU64,
+        parent: FileHandleU64,
+        attr: &sattr3,
+    ) -> Self {
+        let mut dir = Self::Dir(Dir::new(name, id, parent));
+        dir.set_attr(attr);
+        dir
     }
 
     const fn as_dir(&self) -> Result<&Dir, nfsstat3> {
@@ -288,6 +295,9 @@ impl Entry {
     fn set_attr(&mut self, setattr: &sattr3) {
         {
             let attr = self.attr_mut();
+            if let nfs::set_mode3::Some(mode) = setattr.mode {
+                attr.mode = mode;
+            }
             match setattr.atime {
                 nfs::set_atime::DONT_CHANGE => {}
                 nfs::set_atime::SET_TO_CLIENT_TIME(c) => {
@@ -595,7 +605,7 @@ impl MemFs {
             let id = fs.path_to_id_impl(&entry.parent)?;
             let name = filename3(Opaque::owned(entry.name.into_bytes()));
             if entry.is_dir {
-                fs.add_dir(id, name)?;
+                fs.add_dir(id, name, &sattr3::default())?;
             } else {
                 fs.add_file(id, name, &sattr3::default(), entry.content, None)?;
             }
@@ -608,13 +618,14 @@ impl MemFs {
         &self,
         dirid: FileHandleU64,
         dirname: filename3<'static>,
+        attr: &sattr3,
     ) -> Result<(FileHandleU64, fattr3), nfsstat3> {
         let newid: FileHandleU64 = self
             .nextid
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .into();
 
-        let dir = Entry::new_dir(dirname, newid, dirid);
+        let dir = Entry::new_dir(dirname, newid, dirid, attr);
         let attr = dir.attr().clone();
 
         self.fs
@@ -848,8 +859,9 @@ impl NfsFileSystem for MemFs {
         &self,
         dirid: &FileHandleU64,
         dirname: &filename3<'_>,
+        attr: sattr3,
     ) -> impl Future<Output = Result<(FileHandleU64, fattr3), nfsstat3>> + Send {
-        ready(self.add_dir(*dirid, dirname.clone_to_owned()))
+        ready(self.add_dir(*dirid, dirname.clone_to_owned(), &attr))
     }
 
     fn remove(

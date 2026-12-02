@@ -1,4 +1,4 @@
-# Copilot Instructions
+# Agent Instructions
 
 ## Overview
 
@@ -105,14 +105,21 @@ This project follows strict code quality standards:
 - **Expose capabilities, not structure**: return a trait or plain type (`impl Buf`, `Bytes`) rather than internal layout (chunk lists, fields).
 - **Simplicity over micro-optimisation**: don't add lazy initialisation, special cases or extra state to save a tiny allocation or copy. Do it only if a measurement shows the benefit.
 
-### 6. Documentation Audience
+### 6. Documentation Placement and Audience
 
-- Write for the document's intended reader. The CLI README explains flags,
-  limits, and behavior users see when running the binary. The library README
-  and rustdoc explain defaults and configuration APIs for developers.
-- Keep details where their primary audience looks for them. Repeat a detail
-  only when another audience needs it in context; link to the primary
-  documentation when readers only need a way to find more detail.
+- Keep the root README focused on the project overview, crate responsibilities,
+  and links to crate documentation.
+- Use crate READMEs for purpose, getting started, common usage, and important
+  behavior or limitations relevant to their audience.
+- The CLI README is for users running the binary: document flags, operational
+  limits, and observable behavior. Library READMEs are for developers integrating
+  the crate: explain the overall usage and configuration model.
+- Put method signatures, parameter semantics, return values, and implementer
+  obligations in rustdoc on the relevant API, not in README paragraphs.
+- Do not add a README paragraph merely because an API changed. Describe breaking
+  changes and migration steps in the PR description or release notes.
+- Keep each detail in its primary documentation location. Link to it rather than
+  duplicating it unless another audience needs the detail in context.
 - Before publishing or updating a PR, review all added or edited prose in the
   full PR diff against its base, including doc comments and edits from earlier
   commits. Check both technical accuracy and whether each detail belongs in
