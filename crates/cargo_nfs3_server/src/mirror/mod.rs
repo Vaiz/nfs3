@@ -15,7 +15,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use iterator::MirrorFsIterator;
 use iterator_cache::{IteratorCache, IteratorCacheCleaner};
-use nfs3_server::fs_util::{create_dir_with_attrs, metadata_to_fattr3};
+use nfs3_server::fs_util::{metadata_to_fattr3, path_setattr};
 use nfs3_server::nfs3_types::nfs3::{
     createverf3, fattr3, filename3, nfspath3, nfsstat3, sattr3, set_gid3, set_mode3, set_size3,
     set_uid3, stable_how,
@@ -25,7 +25,7 @@ use nfs3_server::vfs::{
     VFSCapabilities,
 };
 use symbols_cache::SymbolsCache;
-use tokio::fs::{File, ReadDir};
+use tokio::fs::{DirBuilder, File, ReadDir};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tracing::debug;
 
@@ -240,7 +240,7 @@ impl NfsFileSystem for Fs {
 
     async fn setattr(&self, id: &Self::Handle, setattr: sattr3) -> Result<fattr3, nfsstat3> {
         let path = self.path(*id)?;
-        nfs3_server::fs_util::path_setattr(&path, &setattr).await?;
+        path_setattr(&path, &setattr).await?;
         self.getattr(id).await
     }
 
@@ -347,9 +347,23 @@ impl NfsFileSystem for Fs {
         let dir_path = self.path(*dirid)?;
         let new_dir_path = dir_path.join(dirname.as_os_str());
 
-        create_dir_with_attrs(&new_dir_path, &attr)
-            .await
-            .map_err(map_io_error)?;
+        let builder = DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            let mut builder = builder;
+            if let set_mode3::Some(mode) = attr.mode {
+                // Match path_setattr's permission policy before the directory is visible.
+                builder.mode((mode | 0o200) & 0o777);
+            }
+            builder
+        };
+        builder.create(&new_dir_path).await.map_err(map_io_error)?;
+
+        let attr = sattr3 {
+            size: set_size3::None,
+            ..attr
+        };
+        path_setattr(&new_dir_path, &attr).await?;
 
         // Register the directory in the cache
         let new_dir_id = self.cache.lookup_by_id(*dirid, dirname.as_os_str(), true)?;

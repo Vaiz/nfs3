@@ -22,18 +22,19 @@ use bytes::Bytes;
 use intaglio::Symbol;
 use intaglio::osstr::SymbolTable;
 use nfs3_server::fs_util::{
-    create_dir_with_attrs, exists_no_traverse, fattr3_differ, file_setattr, metadata_to_fattr3,
-    path_setattr,
+    exists_no_traverse, fattr3_differ, file_setattr, metadata_to_fattr3, path_setattr,
 };
+#[cfg(unix)]
+use nfs3_server::nfs3_types::nfs3::set_mode3;
 use nfs3_server::nfs3_types::nfs3::{
     cookie3, createverf3, fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, sattr3,
-    stable_how,
+    set_size3, stable_how,
 };
 use nfs3_server::tcp::{Builder, NFSTcp};
 use nfs3_server::vfs::{
     DirEntryPlus, FileHandleU64, NextResult, NfsFileSystem, NfsReadFileSystem, ReadDirPlusIterator,
 };
-use tokio::fs::{File, OpenOptions};
+use tokio::fs::{DirBuilder, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tracing::debug;
 
@@ -334,9 +335,26 @@ impl MirrorFs {
                 if exists_no_traverse(&path) {
                     return Err(nfsstat3::NFS3ERR_EXIST);
                 }
-                create_dir_with_attrs(&path, attr)
+                let builder = DirBuilder::new();
+                #[cfg(unix)]
+                let builder = {
+                    let mut builder = builder;
+                    if let set_mode3::Some(mode) = attr.mode {
+                        // Match path_setattr's permission policy before the directory is visible.
+                        builder.mode((mode | 0o200) & 0o777);
+                    }
+                    builder
+                };
+                builder
+                    .create(&path)
                     .await
                     .map_err(|_io_error| nfsstat3::NFS3ERR_IO)?;
+
+                let attr = sattr3 {
+                    size: set_size3::None,
+                    ..attr.clone()
+                };
+                path_setattr(&path, &attr).await?;
             }
             CreateFSObject::File(setattr) => {
                 debug!("create {:?}", path);

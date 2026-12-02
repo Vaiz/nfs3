@@ -15,7 +15,7 @@ use nfs3_types::nfs3::{
     fattr3, fileid3, nfsstat3, nfstime3, sattr3, set_atime, set_gid3, set_mode3, set_mtime,
     set_size3, set_uid3, specdata3,
 };
-use tokio::fs::{DirBuilder, OpenOptions};
+use tokio::fs::OpenOptions;
 use tracing::debug;
 
 /// Compares if file metadata has changed in a significant way
@@ -88,7 +88,8 @@ pub fn metadata_to_fattr3(fileid: fileid3, meta: &Metadata) -> fattr3 {
     }
 }
 
-fn set_path_metadata(path: &Path, setattr: &sattr3) {
+/// Set attributes of a path
+pub async fn path_setattr(path: &Path, setattr: &sattr3) -> Result<(), nfsstat3> {
     match &setattr.atime {
         set_atime::SET_TO_SERVER_TIME => {
             let _ = filetime::set_file_atime(path, filetime::FileTime::now());
@@ -120,31 +121,6 @@ fn set_path_metadata(path: &Path, setattr: &sattr3) {
     if let set_gid3::Some(_) = setattr.gid {
         debug!("Set gid not implemented");
     }
-}
-
-/// Creates a directory, applying timestamps and, on Unix, the requested
-/// permissions under the same policy as [`path_setattr`].
-///
-/// Size and ownership requests are ignored.
-pub async fn create_dir_with_attrs(path: &Path, attr: &sattr3) -> std::io::Result<()> {
-    let builder = DirBuilder::new();
-    #[cfg(unix)]
-    let builder = {
-        let mut builder = builder;
-        if let set_mode3::Some(mode) = attr.mode {
-            // Make the initial permissions no broader than the requested mode under our policy.
-            builder.mode(mode_unmask(mode));
-        }
-        builder
-    };
-    builder.create(path).await?;
-    set_path_metadata(path, attr);
-    Ok(())
-}
-
-/// Set attributes of a path
-pub async fn path_setattr(path: &Path, setattr: &sattr3) -> Result<(), nfsstat3> {
-    set_path_metadata(path, setattr);
     if let set_size3::Some(size3) = setattr.size {
         let file = OpenOptions::new()
             .read(true)
