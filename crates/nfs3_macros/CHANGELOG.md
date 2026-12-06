@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/Vaiz/nfs3/compare/nfs3_macros-v0.5.1...nfs3_macros-v0.6.0) - 2026-12-06
+
+### Added
+
+- [**breaking**] `XdrCodec` now generates implementations for the bytes-based `Encoder` and `Decoder` in `nfs3_types` 0.6.0. The derive name is unchanged, but generated `Pack::pack` and `Unpack::unpack` signatures are incompatible with the previous codec ([#187](https://github.com/Vaiz/nfs3/pull/187)).
+
+### Changed
+
+- Keep the minimum supported Rust version at 1.88 ([#218](https://github.com/Vaiz/nfs3/pull/218)).
+- Release alongside `nfs3_types` 0.6.0, which pins this macro crate to exactly `=0.6.0`.
+
 ## [0.5.1](https://github.com/Vaiz/nfs3/compare/nfs3_macros-v0.5.0...nfs3_macros-v0.5.1) - 2026-10-21
 
 ### Other

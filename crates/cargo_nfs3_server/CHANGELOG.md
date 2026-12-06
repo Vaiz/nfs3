@@ -7,9 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/Vaiz/nfs3/compare/cargo-nfs3-server-v0.2.3...cargo-nfs3-server-v0.3.0) - 2026-12-06
+
+### Changed
+
+- Keep the minimum supported Rust version at 1.88 when building from source ([#218](https://github.com/Vaiz/nfs3/pull/218)).
+- Use the bytes-based codec with shared READ/WRITE payloads and vectored I/O ([#187](https://github.com/Vaiz/nfs3/pull/187)).
+- Limit incoming RPC records to 16 MiB in `--memfs` mode and 2 GiB in directory mode, with at most 256 fragments in either mode ([#185](https://github.com/Vaiz/nfs3/pull/185), [#211](https://github.com/Vaiz/nfs3/pull/211)).
+
 ### Fixed
 
-- MirrorFS synchronizes each write to stable storage before returning `FILE_SYNC`.
+- Preserve MirrorFS directory cookie continuation after read-ahead ([#217](https://github.com/Vaiz/nfs3/pull/217)).
+- Apply requested attributes when creating directories ([#215](https://github.com/Vaiz/nfs3/pull/215)).
+- Preserve existing file contents on unchecked create unless truncation is requested ([#212](https://github.com/Vaiz/nfs3/pull/212)).
+- Synchronize each MirrorFS write to stable storage before returning `FILE_SYNC` ([#201](https://github.com/Vaiz/nfs3/pull/201)).
+- Cap NFS READ counts before accessing the filesystem ([#189](https://github.com/Vaiz/nfs3/pull/189)).
+- Keep listening after recoverable TCP accept errors ([#203](https://github.com/Vaiz/nfs3/pull/203)).
+- Return `NFS3ERR_ROFS` for MKNOD and LINK in read-only mode ([#207](https://github.com/Vaiz/nfs3/pull/207)).
 
 ## [0.2.3](https://github.com/Vaiz/nfs3/compare/cargo-nfs3-server-v0.2.2...cargo-nfs3-server-v0.2.3) - 2026-10-21
 

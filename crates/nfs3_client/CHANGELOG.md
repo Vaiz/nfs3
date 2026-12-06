@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/Vaiz/nfs3/compare/nfs3_client-v0.9.1...nfs3_client-v0.10.0) - 2026-12-06
+
+### Added
+
+- `AsyncRead::async_read_exact_buf` for reading into `BytesMut`, and `AsyncWrite::async_write_vectored` for vectored output ([#187](https://github.com/Vaiz/nfs3/pull/187)).
+- `Debug` implementations for client and connection types no longer require `IO: Debug` ([#188](https://github.com/Vaiz/nfs3/pull/188)).
+
+### Changed
+
+- [**breaking**] `AsyncWrite::async_write_all` takes a mutable `Buf` rather than a byte slice. Update call sites and custom overrides; the new buffer-read and vectored-write methods have default implementations ([#187](https://github.com/Vaiz/nfs3/pull/187)).
+- [**breaking**] Remove `RpcError::FragmentedReply`; fragmented replies are now reassembled. Replace `RpcError::NotFullyParsed { buf, pos }` with `{ remaining: Bytes }` ([#187](https://github.com/Vaiz/nfs3/pull/187)).
+- [**breaking**] Add `RpcError::ConnectionUnusable`; update exhaustive error matches ([#204](https://github.com/Vaiz/nfs3/pull/204)).
+- [**breaking**] Upgrade to `nfs3_types` 0.6.0 with its bytes-based codec and checked RPC authentication/MOUNT constructors. See the [types changelog](../nfs3_types/CHANGELOG.md#060---2026-12-06) for migration details.
+- Keep the minimum supported Rust version at 1.88 ([#218](https://github.com/Vaiz/nfs3/pull/218)).
+
+### Fixed
+
+- Reject RPC records with more than 256 fragments ([#211](https://github.com/Vaiz/nfs3/pull/211)).
+- Refuse connection reuse after interrupted or cancelled RPC I/O, preventing reply/request desynchronization ([#204](https://github.com/Vaiz/nfs3/pull/204)).
+- Update dependencies to remediate advisories ([#173](https://github.com/Vaiz/nfs3/pull/173)).
+
 ## [0.9.1](https://github.com/Vaiz/nfs3/compare/nfs3_client-v0.9.0...nfs3_client-v0.9.1) - 2026-10-21
 
 ### Other
