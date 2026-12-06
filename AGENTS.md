@@ -98,6 +98,9 @@ This project follows strict code quality standards:
 - **Formatting**: Code must be formatted with rustfmt using nightly toolchain
 - **Tests**: All changes must maintain test coverage
 - **Documentation**: Public APIs must be documented
+- **Code organization**: Keep each struct definition together with its `impl` blocks.
+  Never interleave definitions or `impl` blocks belonging to different structs.
+  Prefer placing different structs in separate modules.
 
 ### 5. API Design
 
