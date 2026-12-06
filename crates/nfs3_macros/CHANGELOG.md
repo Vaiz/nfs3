@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- [**breaking**] Raise the minimum supported Rust version to 1.95 ([#171](https://github.com/Vaiz/nfs3/pull/171)).
+- Keep the minimum supported Rust version at 1.88 ([#218](https://github.com/Vaiz/nfs3/pull/218)).
 - Release alongside `nfs3_types` 0.6.0, which pins this macro crate to exactly `=0.6.0`.
 
 ## [0.5.1](https://github.com/Vaiz/nfs3/compare/nfs3_macros-v0.5.0...nfs3_macros-v0.5.1) - 2026-10-21

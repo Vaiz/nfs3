@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [**breaking**] `FileHandle::as_bytes` returns `FileHandleBytes<'_>` instead of `&[u8]`. Adapt custom handle implementations to the bounded representation ([#191](https://github.com/Vaiz/nfs3/pull/191)).
 - [**breaking**] `NfsFileSystem::mkdir` receives the requested `sattr3` attributes; update filesystem implementations to accept and apply them ([#215](https://github.com/Vaiz/nfs3/pull/215)).
 - [**breaking**] Upgrade to `nfs3_types` 0.6.0 with its bytes-based codec and bounded RPC/MOUNT fields. See the [types changelog](../nfs3_types/CHANGELOG.md#060---2026-12-06) for migration details.
-- [**breaking**] Raise the minimum supported Rust version to 1.95 ([#171](https://github.com/Vaiz/nfs3/pull/171)).
+- Keep the minimum supported Rust version at 1.88 ([#218](https://github.com/Vaiz/nfs3/pull/218)).
 - Deprecate legacy TCP listener constructors in favor of `tcp::Builder` ([#184](https://github.com/Vaiz/nfs3/pull/184)).
 - Deprecate `fs_util`; filesystem backends should supply helpers appropriate to their storage and platform ([#216](https://github.com/Vaiz/nfs3/pull/216)).
 - Read RPC records directly from TCP sockets and send encoded records with vectored I/O ([#182](https://github.com/Vaiz/nfs3/pull/182), [#187](https://github.com/Vaiz/nfs3/pull/187)).

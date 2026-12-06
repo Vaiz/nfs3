@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [**breaking**] Remove `RpcError::FragmentedReply`; fragmented replies are now reassembled. Replace `RpcError::NotFullyParsed { buf, pos }` with `{ remaining: Bytes }` ([#187](https://github.com/Vaiz/nfs3/pull/187)).
 - [**breaking**] Add `RpcError::ConnectionUnusable`; update exhaustive error matches ([#204](https://github.com/Vaiz/nfs3/pull/204)).
 - [**breaking**] Upgrade to `nfs3_types` 0.6.0 with its bytes-based codec and checked RPC authentication/MOUNT constructors. See the [types changelog](../nfs3_types/CHANGELOG.md#060---2026-12-06) for migration details.
-- [**breaking**] Raise the minimum supported Rust version to 1.95 ([#171](https://github.com/Vaiz/nfs3/pull/171)).
+- Keep the minimum supported Rust version at 1.88 ([#218](https://github.com/Vaiz/nfs3/pull/218)).
 
 ### Fixed
 

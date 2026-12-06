@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [**breaking**] MOUNT authentication flavors use `BoundedVec<u32, 12>`. This is an implementation limit, not an RFC bound ([#197](https://github.com/Vaiz/nfs3/pull/197)).
 - [**breaking**] `fragment_header::new` takes a `usize` and returns a `Result`, rejecting lengths that cannot fit the RPC marker ([#187](https://github.com/Vaiz/nfs3/pull/187)).
 - [**breaking**] Replace `xdr_codec::Error::Io` with codec-specific errors, including `UnexpectedEof`, `NonZeroPadding`, and `TrailingBytes` ([#187](https://github.com/Vaiz/nfs3/pull/187)).
-- [**breaking**] Raise the minimum supported Rust version to 1.95 ([#171](https://github.com/Vaiz/nfs3/pull/171)).
+- Keep the minimum supported Rust version at 1.88 ([#218](https://github.com/Vaiz/nfs3/pull/218)).
 - Pin `nfs3_macros` to exactly `=0.6.0`, matching this crate's version and codec interface.
 - Store short opaque payloads inline and reuse XDR padding ([#196](https://github.com/Vaiz/nfs3/pull/196), [#202](https://github.com/Vaiz/nfs3/pull/202)).
 

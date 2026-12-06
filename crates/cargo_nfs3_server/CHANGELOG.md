@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- [**breaking**] Raise the minimum supported Rust version to 1.95 when building from source ([#171](https://github.com/Vaiz/nfs3/pull/171)).
+- Keep the minimum supported Rust version at 1.88 when building from source ([#218](https://github.com/Vaiz/nfs3/pull/218)).
 - Use the bytes-based codec with shared READ/WRITE payloads and vectored I/O ([#187](https://github.com/Vaiz/nfs3/pull/187)).
 - Limit incoming RPC records to 16 MiB in `--memfs` mode and 2 GiB in directory mode, with at most 256 fragments in either mode ([#185](https://github.com/Vaiz/nfs3/pull/185), [#211](https://github.com/Vaiz/nfs3/pull/211)).
 
