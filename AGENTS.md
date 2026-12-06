@@ -116,12 +116,6 @@ This project follows strict code quality standards:
 - **Respect error contracts**: if an error terminates an operation and invalidates
   its iterator or cursor, discard that state rather than caching it for reuse.
   Preserve existing optional-result semantics and failure diagnostics.
-- **Compare designs concretely**: explain the actual failure a design prevents
-  relative to the alternative. If both are correct, compare their code and state
-  requirements instead of claiming one is inherently safer.
-- **Review the requirements, not the score**: seek actionable findings against
-  real behavior. A high review rating does not replace checking simplicity,
-  caller contracts, or compliance with these instructions.
 
 ### 6. Documentation Placement and Audience
 
@@ -132,8 +126,6 @@ This project follows strict code quality standards:
 - The CLI README is for users running the binary: document flags, operational
   limits, and observable behavior. Library READMEs are for developers integrating
   the crate: explain the overall usage and configuration model.
-  Do not put protocol-client implementation advice in the CLI README, such as
-  which cookies to send or how a client should retry a request.
 - Put method signatures, parameter semantics, return values, and implementer
   obligations in rustdoc on the relevant API, not in README paragraphs.
 - Do not add a README paragraph merely because an API changed. Describe breaking
