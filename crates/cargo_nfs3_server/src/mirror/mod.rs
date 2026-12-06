@@ -3,8 +3,10 @@
     reason = "The existing mirror backend retains the legacy filesystem utilities"
 )]
 
+mod cached_iterator_info;
 mod iterator;
 mod iterator_cache;
+mod iterator_cache_cleaner;
 mod symbols_cache;
 
 use std::future::ready;
@@ -13,8 +15,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use cached_iterator_info::CachedIteratorInfo;
 use iterator::MirrorFsIterator;
-use iterator_cache::{CachedIteratorInfo, IteratorCache, IteratorCacheCleaner};
+use iterator_cache::IteratorCache;
+use iterator_cache_cleaner::IteratorCacheCleaner;
 use nfs3_server::fs_util::{metadata_to_fattr3, path_setattr};
 use nfs3_server::nfs3_types::nfs3::{
     createverf3, fattr3, filename3, nfspath3, nfsstat3, sattr3, set_gid3, set_mode3, set_size3,
