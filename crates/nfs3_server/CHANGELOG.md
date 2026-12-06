@@ -11,33 +11,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- [**breaking**] bytes-based XDR codec with shared READ/WRITE payloads ([#187](https://github.com/Vaiz/nfs3/pull/187))
-- simplify standard trait implementations with derive-where ([#188](https://github.com/Vaiz/nfs3/pull/188))
-- *(nfs3_server)* add a typed TCP listener builder ([#184](https://github.com/Vaiz/nfs3/pull/184))
-- *(nfs3_server)* read RPC records directly from TCP sockets ([#182](https://github.com/Vaiz/nfs3/pull/182))
-- *(nfs3_server)* add support for limiting the size of incoming RPC messages ([#181](https://github.com/Vaiz/nfs3/pull/181))
+- Typed `tcp::Builder` with filesystem selection, export path, generation number, and an optional incoming RPC record size limit ([#181](https://github.com/Vaiz/nfs3/pull/181), [#184](https://github.com/Vaiz/nfs3/pull/184)).
+- `FileHandleBytes` for borrowed or owned bounded file handle representations ([#191](https://github.com/Vaiz/nfs3/pull/191)).
+- UUID file handle example ([#213](https://github.com/Vaiz/nfs3/pull/213)).
+
+### Changed
+
+- [**breaking**] `NfsReadFileSystem::read` returns `Bytes` instead of `Vec<u8>`, and `NfsFileSystem::write` takes owned `Bytes` instead of `&[u8]`, enabling shared READ/WRITE payloads ([#187](https://github.com/Vaiz/nfs3/pull/187)).
+- [**breaking**] `FileHandle::as_bytes` returns `FileHandleBytes<'_>` instead of `&[u8]`. Adapt custom handle implementations to the bounded representation ([#191](https://github.com/Vaiz/nfs3/pull/191)).
+- [**breaking**] `NfsFileSystem::mkdir` receives the requested `sattr3` attributes; update filesystem implementations to accept and apply them ([#215](https://github.com/Vaiz/nfs3/pull/215)).
+- [**breaking**] Upgrade to `nfs3_types` 0.6.0 with its bytes-based codec and bounded RPC/MOUNT fields. See the [types changelog](../nfs3_types/CHANGELOG.md#060---2026-12-06) for migration details.
+- [**breaking**] Raise the minimum supported Rust version to 1.95 ([#171](https://github.com/Vaiz/nfs3/pull/171)).
+- Deprecate legacy TCP listener constructors in favor of `tcp::Builder` ([#184](https://github.com/Vaiz/nfs3/pull/184)).
+- Deprecate `fs_util`; filesystem backends should supply helpers appropriate to their storage and platform ([#216](https://github.com/Vaiz/nfs3/pull/216)).
+- Read RPC records directly from TCP sockets and send encoded records with vectored I/O ([#182](https://github.com/Vaiz/nfs3/pull/182), [#187](https://github.com/Vaiz/nfs3/pull/187)).
 
 ### Fixed
 
-- *(nfs3_server)* pass sattr3 to MKDIR ([#215](https://github.com/Vaiz/nfs3/pull/215))
-- preserve MirrorFS file contents on unchecked create ([#212](https://github.com/Vaiz/nfs3/pull/212))
-- limit RPC records to 256 fragments ([#211](https://github.com/Vaiz/nfs3/pull/211))
-- *(nfs3_server)* return NFS3ERR_ROFS for MKNOD and LINK on read-only filesystems ([#207](https://github.com/Vaiz/nfs3/pull/207))
-- *(server)* keep the TCP listener running after recoverable accept errors ([#203](https://github.com/Vaiz/nfs3/pull/203))
-- [**breaking**] bound MOUNT authentication flavors ([#197](https://github.com/Vaiz/nfs3/pull/197))
-- [**breaking**] enforce XDR bounds for RPC auth, NFS handles, and MOUNT fields ([#191](https://github.com/Vaiz/nfs3/pull/191))
-- cap NFS READ counts before calling the VFS ([#189](https://github.com/Vaiz/nfs3/pull/189))
-- cap incoming RPC records in the CLI and server examples ([#185](https://github.com/Vaiz/nfs3/pull/185))
-- apply recommended Clippy lints workspace-wide ([#177](https://github.com/Vaiz/nfs3/pull/177))
-
-### Other
-
-- *(nfs3_server)* deprecate filesystem utilities ([#216](https://github.com/Vaiz/nfs3/pull/216))
-- add UUID file handle example to nfs3_server ([#213](https://github.com/Vaiz/nfs3/pull/213))
-- update authors for nfs3_server ([#206](https://github.com/Vaiz/nfs3/pull/206))
-- *(nfs3_server)* keep UNIX credentials local to RPC dispatch ([#205](https://github.com/Vaiz/nfs3/pull/205))
-- *(types)* store small bounded XDR opaques inline ([#196](https://github.com/Vaiz/nfs3/pull/196))
-- [**breaking**] bump MSRV to Rust 1.95 ([#171](https://github.com/Vaiz/nfs3/pull/171))
+- Pass requested attributes to MKDIR implementations ([#215](https://github.com/Vaiz/nfs3/pull/215)).
+- Reject RPC records with more than 256 fragments ([#211](https://github.com/Vaiz/nfs3/pull/211)).
+- Return `NFS3ERR_ROFS` for MKNOD and LINK on read-only filesystems ([#207](https://github.com/Vaiz/nfs3/pull/207)).
+- Keep the TCP listener running after recoverable accept errors ([#203](https://github.com/Vaiz/nfs3/pull/203)).
+- Cap NFS READ counts using the export's FSINFO before calling the VFS ([#189](https://github.com/Vaiz/nfs3/pull/189)).
+- Validate normalized export paths before binding, and reject malformed or oversized authentication data ([#191](https://github.com/Vaiz/nfs3/pull/191)).
 
 ## [0.11.1](https://github.com/Vaiz/nfs3/compare/nfs3_server-v0.11.0...nfs3_server-v0.11.1) - 2026-10-21
 

@@ -11,11 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- [**breaking**] bytes-based XDR codec with shared READ/WRITE payloads ([#187](https://github.com/Vaiz/nfs3/pull/187))
+- [**breaking**] `XdrCodec` now generates implementations for the bytes-based `Encoder` and `Decoder` in `nfs3_types` 0.6.0. The derive name is unchanged, but generated `Pack::pack` and `Unpack::unpack` signatures are incompatible with the previous codec ([#187](https://github.com/Vaiz/nfs3/pull/187)).
 
-### Fixed
+### Changed
 
-- apply recommended Clippy lints workspace-wide ([#177](https://github.com/Vaiz/nfs3/pull/177))
+- [**breaking**] Raise the minimum supported Rust version to 1.95 ([#171](https://github.com/Vaiz/nfs3/pull/171)).
+- Release alongside `nfs3_types` 0.6.0, which pins this macro crate to exactly `=0.6.0`.
 
 ## [0.5.1](https://github.com/Vaiz/nfs3/compare/nfs3_macros-v0.5.0...nfs3_macros-v0.5.1) - 2026-10-21
 

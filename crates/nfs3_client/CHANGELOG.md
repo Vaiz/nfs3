@@ -11,20 +11,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- [**breaking**] bytes-based XDR codec with shared READ/WRITE payloads ([#187](https://github.com/Vaiz/nfs3/pull/187))
-- simplify standard trait implementations with derive-where ([#188](https://github.com/Vaiz/nfs3/pull/188))
+- `AsyncRead::async_read_exact_buf` for reading into `BytesMut`, and `AsyncWrite::async_write_vectored` for vectored output ([#187](https://github.com/Vaiz/nfs3/pull/187)).
+- `Debug` implementations for client and connection types no longer require `IO: Debug` ([#188](https://github.com/Vaiz/nfs3/pull/188)).
+
+### Changed
+
+- [**breaking**] `AsyncWrite::async_write_all` takes a mutable `Buf` rather than a byte slice. Update call sites and custom overrides; the new buffer-read and vectored-write methods have default implementations ([#187](https://github.com/Vaiz/nfs3/pull/187)).
+- [**breaking**] Remove `RpcError::FragmentedReply`; fragmented replies are now reassembled. Replace `RpcError::NotFullyParsed { buf, pos }` with `{ remaining: Bytes }` ([#187](https://github.com/Vaiz/nfs3/pull/187)).
+- [**breaking**] Add `RpcError::ConnectionUnusable`; update exhaustive error matches ([#204](https://github.com/Vaiz/nfs3/pull/204)).
+- [**breaking**] Upgrade to `nfs3_types` 0.6.0 with its bytes-based codec and checked RPC authentication/MOUNT constructors. See the [types changelog](../nfs3_types/CHANGELOG.md#060---2026-12-06) for migration details.
+- [**breaking**] Raise the minimum supported Rust version to 1.95 ([#171](https://github.com/Vaiz/nfs3/pull/171)).
 
 ### Fixed
 
-- limit RPC records to 256 fragments ([#211](https://github.com/Vaiz/nfs3/pull/211))
-- *(nfs3_client)* refuse RPC reuse after interrupted I/O ([#204](https://github.com/Vaiz/nfs3/pull/204))
-- [**breaking**] enforce XDR bounds for RPC auth, NFS handles, and MOUNT fields ([#191](https://github.com/Vaiz/nfs3/pull/191))
-- apply recommended Clippy lints workspace-wide ([#177](https://github.com/Vaiz/nfs3/pull/177))
-- remediate dependency advisories and define license policy ([#173](https://github.com/Vaiz/nfs3/pull/173))
-
-### Other
-
-- fix Rust 1.99 Clippy lints in RPC client mock ([#193](https://github.com/Vaiz/nfs3/pull/193))
+- Reject RPC records with more than 256 fragments ([#211](https://github.com/Vaiz/nfs3/pull/211)).
+- Refuse connection reuse after interrupted or cancelled RPC I/O, preventing reply/request desynchronization ([#204](https://github.com/Vaiz/nfs3/pull/204)).
+- Update dependencies to remediate advisories ([#173](https://github.com/Vaiz/nfs3/pull/173)).
 
 ## [0.9.1](https://github.com/Vaiz/nfs3/compare/nfs3_client-v0.9.0...nfs3_client-v0.9.1) - 2026-10-21
 
