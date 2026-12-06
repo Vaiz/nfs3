@@ -19,6 +19,11 @@ closes the connection if a record exceeds the cap.
 The CLI serves at most **1 MiB** per NFS READ request, as reported by FSINFO.
 Clients can continue a partial read at the next offset.
 
+For directory exports, listing cookies support forward pagination, not random
+seeks. Restart the listing from cookie zero if the server returns `BAD_COOKIE`;
+for example, a paused listing can expire after a minute or be displaced by
+other listings of the same directory.
+
 ## Usage
 
 ### Installation
