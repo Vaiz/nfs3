@@ -663,6 +663,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn readdir_discards_cursor_after_entry_lookup_error() {
+        let (dir, fs, root) = create_test_fs_with_files(&["first", "second"]).await;
+        let mut iter = fs.readdir(&root, 0).await.unwrap();
+        let NextResult::Ok(first) = iter.next().await else {
+            panic!("expected first entry");
+        };
+        drop(iter);
+
+        // Use an unknown parent so the next entry's handle lookup fails.
+        let cursor = fs.iterator_cache.take(root, first.cookie).unwrap();
+        let unknown = FileHandleU64::new(u64::MAX);
+        let mut iter = MirrorFsIterator::new(&fs, unknown, dir.path().into(), cursor, first.cookie);
+        assert!(matches!(
+            ReadDirIterator::next(&mut iter).await,
+            NextResult::Err(nfsstat3::NFS3ERR_BADHANDLE)
+        ));
+        drop(iter);
+        assert!(fs.iterator_cache.take(unknown, first.cookie).is_none());
+    }
+
+    #[tokio::test]
     async fn test_cookie_validation_in_readdir() {
         let (_temp_dir, fs, root_handle) =
             create_test_fs_with_files(&["file1.txt", "file2.txt", "file3.txt"]).await;
