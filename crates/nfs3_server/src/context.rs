@@ -60,7 +60,7 @@ where
             mount_signal: None,
             export_path: normalized_export_path(export_name)?,
             transaction_tracker: Arc::new(TransactionTracker::new(
-                std::time::Duration::from_mins(1),
+                std::time::Duration::from_secs(60),
                 256,
                 1024,
             )),
