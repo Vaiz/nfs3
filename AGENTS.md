@@ -98,12 +98,24 @@ This project follows strict code quality standards:
 - **Formatting**: Code must be formatted with rustfmt using nightly toolchain
 - **Tests**: All changes must maintain test coverage
 - **Documentation**: Public APIs must be documented
+- **Code organization**: Keep each struct definition together with its `impl` blocks.
+  Never interleave definitions or `impl` blocks belonging to different structs.
+  Prefer placing different structs in separate modules.
 
 ### 5. API Design
 
 - **Design for the workspace**: the crates are tightly coupled. Shape APIs around their real callers here, not hypothetical general-purpose ones.
 - **Expose capabilities, not structure**: return a trait or plain type (`impl Buf`, `Bytes`) rather than internal layout (chunk lists, fields).
 - **Simplicity over micro-optimisation**: don't add lazy initialisation, special cases or extra state to save a tiny allocation or copy. Do it only if a measurement shows the benefit.
+- **Trace real control flow**: verify callers before introducing cancellation,
+  retry, or reuse machinery. Distinguish cancelling an operation from cancelling
+  its owning request; do not design for hypothetical reuse that callers never perform.
+- **Resolve known decisions early**: prefer selecting behavior at initialization
+  when the inputs already determine it. Avoid retaining inputs or adding state
+  machines just to repeat that decision during each operation.
+- **Respect error contracts**: if an error terminates an operation and invalidates
+  its iterator or cursor, discard that state rather than caching it for reuse.
+  Preserve existing optional-result semantics and failure diagnostics.
 
 ### 6. Documentation Placement and Audience
 
@@ -126,6 +138,10 @@ This project follows strict code quality standards:
   that document for its intended reader.
 
 ### 7. Common Patterns
+
+- After completing and validating requested changes, commit and push the current
+  session branch unless the user explicitly asks otherwise. Keep the linked PR
+  description accurate; do not leave completed work only in the local worktree.
 
 #### Checking Project Health
 ```

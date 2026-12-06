@@ -3,6 +3,7 @@
     reason = "The existing mirror backend retains the legacy filesystem utilities"
 )]
 
+mod directory_cursor;
 mod iterator;
 mod iterator_cache;
 mod symbols_cache;
@@ -10,11 +11,11 @@ mod symbols_cache;
 use std::future::ready;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use bytes::Bytes;
-use iterator::MirrorFsIterator;
-use iterator_cache::{IteratorCache, IteratorCacheCleaner};
+use directory_cursor::DirectoryCursor;
+use iterator::CachedIterator;
+use iterator_cache::IteratorCache;
 use nfs3_server::fs_util::{metadata_to_fattr3, path_setattr};
 use nfs3_server::nfs3_types::nfs3::{
     createverf3, fattr3, filename3, nfspath3, nfsstat3, sattr3, set_gid3, set_mode3, set_size3,
@@ -25,7 +26,7 @@ use nfs3_server::vfs::{
     VFSCapabilities,
 };
 use symbols_cache::SymbolsCache;
-use tokio::fs::{DirBuilder, File, ReadDir};
+use tokio::fs::{DirBuilder, File};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tracing::debug;
 
@@ -34,25 +35,19 @@ use crate::string_ext::{FromOsString, IntoOsString};
 #[derive(Debug)]
 pub struct Fs {
     root: PathBuf,
-    cache: Arc<SymbolsCache>,
+    cache: SymbolsCache,
     iterator_cache: Arc<IteratorCache>,
-    _cleaner_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Fs {
     pub fn new(root: impl AsRef<Path>) -> Self {
         let root = root.as_ref().to_path_buf();
-        let cache = Arc::new(SymbolsCache::new(root.clone()));
-        let iterator_cache = Arc::new(IteratorCache::new(Duration::from_mins(1), 20));
-        let cleaner =
-            IteratorCacheCleaner::new(Arc::clone(&iterator_cache), Duration::from_secs(30));
-        let cleaner_handle = cleaner.start();
+        let cache = SymbolsCache::new(root.clone());
 
         Self {
             root,
             cache,
-            iterator_cache,
-            _cleaner_handle: Some(cleaner_handle),
+            iterator_cache: IteratorCache::new(),
         }
     }
 
@@ -87,37 +82,9 @@ impl Fs {
         &self,
         dirid: FileHandleU64,
         cookie: u64,
-    ) -> Result<MirrorFsIterator, nfsstat3> {
-        let (read_dir, cookie_value) = self.initialize_read_dir(dirid, cookie).await?;
-
-        Ok(MirrorFsIterator::new(
-            self.root.clone(),
-            Arc::clone(&self.cache),
-            Arc::clone(&self.iterator_cache),
-            dirid,
-            Some(read_dir),
-            cookie_value,
-        ))
-    }
-
-    /// Initialize the `ReadDir` state based on the cookie value.
-    /// Returns (`ReadDir`, `actual_cookie`) tuple.
-    async fn initialize_read_dir(
-        &self,
-        dirid: FileHandleU64,
-        cookie: u64,
-    ) -> Result<(ReadDir, u64), nfsstat3> {
-        let dir_path = {
-            let relative_path = self.cache.handle_to_path(dirid)?;
-            self.root.join(&relative_path)
-        };
-
-        if cookie == 0 {
-            debug!(
-                "Creating new ReadDir for directory: {} (cookie = 0)",
-                dir_path.display()
-            );
-            // Check if it's a directory
+    ) -> Result<CachedIterator<'_>, nfsstat3> {
+        let dir_path = self.path(dirid)?;
+        let cursor = if cookie == 0 {
             let metadata = tokio::fs::symlink_metadata(&dir_path)
                 .await
                 .map_err(|_io_error| nfsstat3::NFS3ERR_NOENT)?;
@@ -127,18 +94,18 @@ impl Fs {
             let read_dir = tokio::fs::read_dir(&dir_path)
                 .await
                 .map_err(|_io_error| nfsstat3::NFS3ERR_IO)?;
-            let base = self.iterator_cache.generate_base_cookie();
-            Ok((read_dir, base))
-        } else if let Some(cached_info) = self.iterator_cache.pop_state(dirid, cookie) {
-            debug!(
-                "Reusing cached ReadDir for directory: {} at cookie: {cookie}",
-                dir_path.display()
-            );
-            Ok((cached_info.read_dir, cached_info.cookie))
+            DirectoryCursor::new(read_dir)
         } else {
-            debug!("No cached ReadDir found for cookie {cookie}, returning BAD_COOKIE error");
-            Err(nfsstat3::NFS3ERR_BAD_COOKIE)
-        }
+            self.iterator_cache.take(dirid, cookie).ok_or_else(|| {
+                debug!(
+                    directory = %dir_path.display(),
+                    cookie,
+                    "No cached directory cursor, returning BAD_COOKIE"
+                );
+                nfsstat3::NFS3ERR_BAD_COOKIE
+            })?
+        };
+        Ok(CachedIterator::new(self, dirid, dir_path, cursor, cookie))
     }
 }
 
@@ -611,6 +578,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn readdir_resumes_before_read_ahead_entry() {
+        let (_temp_dir, fs, root) = create_test_fs_with_files(&["first", "second"]).await;
+        let mut iter = fs.readdir(&root, 0).await.unwrap();
+        let NextResult::Ok(first) = iter.next().await else {
+            panic!("expected first entry");
+        };
+        let NextResult::Ok(read_ahead) = iter.next().await else {
+            panic!("expected read-ahead entry");
+        };
+        drop(iter);
+
+        // Opening either continuation without polling must not invalidate the other.
+        drop(fs.readdir(&root, read_ahead.cookie).await.unwrap());
+        drop(fs.readdir(&root, first.cookie).await.unwrap());
+        let mut rejected_again = fs.readdir(&root, first.cookie).await.unwrap();
+        let NextResult::Ok(entry) = rejected_again.next().await else {
+            panic!("expected replayed entry");
+        };
+        assert_eq!(entry, read_ahead);
+        drop(rejected_again);
+
+        let mut resumed = fs.readdir(&root, first.cookie).await.unwrap();
+        let NextResult::Ok(entry) = resumed.next().await else {
+            panic!("expected replayed entry");
+        };
+        assert_eq!(entry, read_ahead);
+        assert!(matches!(resumed.next().await, NextResult::Eof));
+        drop(resumed);
+        assert!(matches!(
+            fs.readdir(&root, entry.cookie).await,
+            Err(nfsstat3::NFS3ERR_BAD_COOKIE)
+        ));
+    }
+
+    #[tokio::test]
+    async fn readdirplus_resumes_before_read_ahead_entry() {
+        let (_temp_dir, fs, root) = create_test_fs_with_files(&["first", "second", "third"]).await;
+        let mut iter = fs.readdirplus(&root, 0).await.unwrap();
+        let NextResult::Ok(first) = iter.next().await else {
+            panic!("expected first entry");
+        };
+        let NextResult::Ok(read_ahead) = iter.next().await else {
+            panic!("expected read-ahead entry");
+        };
+        drop(iter);
+
+        // Dropping an unpolled continuation must also preserve the read-ahead entry.
+        drop(fs.readdirplus(&root, first.cookie).await.unwrap());
+        let mut resumed = fs.readdirplus(&root, first.cookie).await.unwrap();
+        let NextResult::Ok(entry) = resumed.next().await else {
+            panic!("expected replayed entry");
+        };
+        assert_eq!(entry.cookie, read_ahead.cookie);
+        assert_eq!(entry.name, read_ahead.name);
+        assert_eq!(entry.name_handle, read_ahead.name_handle);
+        assert_eq!(
+            entry.name_attributes.unwrap().fileid,
+            read_ahead.name_attributes.unwrap().fileid
+        );
+
+        drop(resumed);
+        drop(fs.readdirplus(&root, entry.cookie).await.unwrap());
+        let mut tail = fs.readdirplus(&root, entry.cookie).await.unwrap();
+        assert!(matches!(tail.next().await, NextResult::Ok(_)));
+        assert!(matches!(tail.next().await, NextResult::Eof));
+    }
+
+    #[tokio::test]
+    async fn readdir_skips_pending_replay_when_resuming_at_latest_cookie() {
+        let (_temp_dir, fs, root) = create_test_fs_with_files(&["first", "second"]).await;
+        let mut iter = fs.readdir(&root, 0).await.unwrap();
+        let NextResult::Ok(first) = iter.next().await else {
+            panic!("expected first entry");
+        };
+        let NextResult::Ok(last) = iter.next().await else {
+            panic!("expected last entry");
+        };
+        drop(iter);
+
+        drop(fs.readdirplus(&root, first.cookie).await.unwrap());
+        let mut resumed = fs.readdir(&root, last.cookie).await.unwrap();
+        assert!(matches!(resumed.next().await, NextResult::Eof));
+    }
+
+    #[tokio::test]
+    async fn readdir_discards_cursor_after_entry_lookup_error() {
+        let (dir, fs, root) = create_test_fs_with_files(&["first", "second"]).await;
+        let mut iter = fs.readdir(&root, 0).await.unwrap();
+        let NextResult::Ok(first) = iter.next().await else {
+            panic!("expected first entry");
+        };
+        drop(iter);
+
+        // Use an unknown parent so the next entry's handle lookup fails.
+        let cursor = fs.iterator_cache.take(root, first.cookie).unwrap();
+        let unknown = FileHandleU64::new(u64::MAX);
+        let mut iter = CachedIterator::new(&fs, unknown, dir.path().into(), cursor, first.cookie);
+        assert!(matches!(
+            ReadDirIterator::next(&mut iter).await,
+            NextResult::Err(nfsstat3::NFS3ERR_BADHANDLE)
+        ));
+        drop(iter);
+        assert!(fs.iterator_cache.take(unknown, first.cookie).is_none());
+    }
+
+    #[tokio::test]
     async fn test_cookie_validation_in_readdir() {
         let (_temp_dir, fs, root_handle) =
             create_test_fs_with_files(&["file1.txt", "file2.txt", "file3.txt"]).await;
@@ -721,8 +794,7 @@ mod tests {
 
         let mut all_cookies = std::collections::HashSet::new();
 
-        for i in 0..3 {
-            println!("Testing iterator {i}");
+        for _ in 0..3 {
             let mut iter = fs
                 .readdir(&root_handle, 0)
                 .await
@@ -731,22 +803,12 @@ mod tests {
             loop {
                 match iter.next().await {
                     NextResult::Ok(entry) => {
-                        println!(
-                            "  Entry: {:?} with cookie: {:#018x}",
-                            entry.name, entry.cookie
-                        );
+                        assert_ne!(entry.cookie, 0, "zero restarts a listing");
                         assert!(
                             all_cookies.insert(entry.cookie),
                             "Cookie {:#018x} is not unique! Already seen in previous iterator.",
                             entry.cookie
                         );
-
-                        let counter = (entry.cookie >> 32) as u32;
-                        let position = (entry.cookie & 0xFFFF_FFFF) as u32;
-
-                        println!("    Counter: {counter}, Position: {position}");
-
-                        assert!(position > 0, "Position should be > 0, got {position}");
                     }
                     NextResult::Eof => break,
                     NextResult::Err(e) => panic!("Unexpected error: {e}"),
@@ -754,10 +816,6 @@ mod tests {
             }
         }
 
-        println!("Total unique cookies generated: {}", all_cookies.len());
-        assert!(
-            all_cookies.len() >= 3,
-            "Should have generated unique cookies across multiple iterations"
-        );
+        assert_eq!(all_cookies.len(), 6);
     }
 }
