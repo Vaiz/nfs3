@@ -1,23 +1,24 @@
+use std::mem;
 use std::path::PathBuf;
 
 use nfs3_server::fs_util::metadata_to_fattr3;
-use nfs3_server::nfs3_types::nfs3::nfsstat3;
 use nfs3_server::vfs::{
     DirEntry, DirEntryPlus, FileHandleU64, NextResult, ReadDirIterator, ReadDirPlusIterator,
 };
 use tracing::debug;
 
+mod active_directory;
+use active_directory::ActiveDirectory;
+
 use super::{DirectoryCursor, Fs};
-use crate::string_ext::{FromOsString, IntoOsString};
+use crate::string_ext::IntoOsString;
 
 /// Implements the `ReadDirIterator` and `ReadDirPlusIterator` traits for the mirror filesystem.
 #[derive(Debug)]
-pub(super) struct MirrorFsIterator<'a> {
-    fs: &'a Fs,
-    dirid: FileHandleU64,
-    dir_path: PathBuf,
-    cursor: Option<DirectoryCursor>,
-    replay: Option<DirEntry>,
+pub(super) enum MirrorFsIterator<'a> {
+    Replay(ActiveDirectory<'a>, DirEntry),
+    Reading(ActiveDirectory<'a>),
+    Finished,
 }
 
 impl<'a> MirrorFsIterator<'a> {
@@ -34,50 +35,27 @@ impl<'a> MirrorFsIterator<'a> {
             .as_ref()
             .filter(|(before, _)| *before == cookie)
             .map(|(_, entry)| entry.clone());
-        Self {
-            fs,
-            dirid,
-            dir_path,
-            cursor: Some(cursor),
-            replay,
+        let directory = ActiveDirectory::new(fs, dirid, dir_path, cursor);
+        match replay {
+            Some(entry) => Self::Replay(directory, entry),
+            None => Self::Reading(directory),
         }
     }
 }
 
 impl ReadDirIterator for MirrorFsIterator<'_> {
     async fn next(&mut self) -> NextResult<DirEntry> {
-        if let Some(entry) = self.replay.take() {
-            return NextResult::Ok(entry);
-        }
-        let Some(mut cursor) = self.cursor.take() else {
-            return NextResult::Eof;
+        let (directory, entry) = match mem::replace(self, Self::Finished) {
+            Self::Replay(directory, entry) => (directory, entry),
+            Self::Reading(mut directory) => match directory.next().await {
+                NextResult::Ok(entry) => (directory, entry),
+                NextResult::Err(e) => return NextResult::Err(e),
+                NextResult::Eof => return NextResult::Eof,
+            },
+            Self::Finished => return NextResult::Eof,
         };
-        let name = match cursor.stream.next_entry().await {
-            Ok(Some(entry)) => entry.file_name(),
-            Ok(None) => return NextResult::Eof,
-            Err(_) => return NextResult::Err(nfsstat3::NFS3ERR_IO),
-        };
-        let handle = match self.fs.cache.lookup_by_id(self.dirid, &name, false) {
-            Ok(handle) => handle,
-            Err(e) => return NextResult::Err(e),
-        };
-        let entry = DirEntry {
-            fileid: handle.as_u64(),
-            name: FromOsString::from_os_string(name),
-            cookie: self.fs.iterator_cache.next_cookie(),
-        };
-        let before = cursor.last.as_ref().map_or(0, |(_, last)| last.cookie);
-        cursor.last = Some((before, entry.clone()));
-        self.cursor = Some(cursor);
+        *self = Self::Reading(directory);
         NextResult::Ok(entry)
-    }
-}
-
-impl Drop for MirrorFsIterator<'_> {
-    fn drop(&mut self) {
-        if let Some(cursor) = self.cursor.take().filter(|cursor| cursor.last.is_some()) {
-            self.fs.iterator_cache.put(self.dirid, cursor);
-        }
     }
 }
 
@@ -88,7 +66,10 @@ impl ReadDirPlusIterator<FileHandleU64> for MirrorFsIterator<'_> {
             NextResult::Eof => return NextResult::Eof,
             NextResult::Err(e) => return NextResult::Err(e),
         };
-        let path = self.dir_path.join(entry.name.as_os_str());
+        let Self::Reading(directory) = self else {
+            unreachable!("a returned entry leaves the iterator in the reading state");
+        };
+        let path = directory.path.join(entry.name.as_os_str());
         let attributes = tokio::fs::symlink_metadata(&path)
             .await
             .inspect_err(|error| {
