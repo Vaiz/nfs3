@@ -13,6 +13,7 @@ repository = "https://github.com/Vaiz/nfs3"
 license = "Unlicense"
 
 [workspace.dependencies]
+# Keep the exact nfs3_macros version equal to nfs3_types.
 nfs3_macros = { version = "=0.6.0", path = "crates/nfs3_macros" }
 nfs3_types = { version = "0.6.0", path = "crates/nfs3_types" }
 nfs3_server = { version = "0.12.0", path = "crates/nfs3_server" }
