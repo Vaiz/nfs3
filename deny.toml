@@ -1,2 +1,6 @@
 [licenses]
 allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "Unicode-3.0", "Unlicense"]
+
+[bans]
+# Transitive proc macros still use syn 2 alongside the workspace's syn 3.
+skip = [{ name = "syn", version = "2" }]
