@@ -479,6 +479,90 @@ pub async fn readdirplus_basic(ctx: &mut TestContext, subdir: PathBuf, subdir_fh
     assert_eq!(found_files, 3, "Should find all 3 created files");
 }
 
+pub(crate) async fn directory_pagination(
+    ctx: &mut TestContext,
+    subdir: PathBuf,
+    subdir_fh: nfs_fh3,
+) {
+    let expected: std::collections::HashSet<_> =
+        (0..50).map(|i| format!("page_{i:03}.txt")).collect();
+    for name in &expected {
+        fs::write(subdir.join(name), "content").expect("failed to write test file");
+    }
+
+    // Exercise READDIR's count and both independent READDIRPLUS limits.
+    for (plus, dircount, maxcount) in [(false, 512, 512), (true, 512, 8192), (true, 8192, 512)] {
+        let mut cookie = 0;
+        let mut verifier = cookieverf3::default();
+        let mut found = std::collections::HashSet::new();
+        let mut finished = false;
+        for page in 0..50 {
+            let (entries, eof, next_verifier) = if plus {
+                let result = ctx
+                    .client
+                    .readdirplus(&READDIRPLUS3args {
+                        dir: subdir_fh.clone(),
+                        cookie,
+                        cookieverf: verifier,
+                        dircount,
+                        maxcount,
+                    })
+                    .await
+                    .expect("paginated readdirplus RPC failed")
+                    .expect("paginated readdirplus failed");
+                (
+                    result
+                        .reply
+                        .entries
+                        .0
+                        .into_iter()
+                        .map(|e| (e.name, e.cookie))
+                        .collect::<Vec<_>>(),
+                    result.reply.eof,
+                    result.cookieverf,
+                )
+            } else {
+                let result = ctx
+                    .client
+                    .readdir(&READDIR3args {
+                        dir: subdir_fh.clone(),
+                        cookie,
+                        cookieverf: verifier,
+                        count: dircount,
+                    })
+                    .await
+                    .expect("paginated readdir RPC failed")
+                    .expect("paginated readdir failed");
+                (
+                    result
+                        .reply
+                        .entries
+                        .0
+                        .into_iter()
+                        .map(|e| (e.name, e.cookie))
+                        .collect::<Vec<_>>(),
+                    result.reply.eof,
+                    result.cookieverf,
+                )
+            };
+            verifier = next_verifier;
+            assert!(!entries.is_empty() || eof, "page must make progress");
+            for (name, next_cookie) in entries {
+                let name = String::from_utf8(name.0.as_ref().to_vec()).unwrap();
+                assert!(found.insert(name), "directory entry repeated");
+                cookie = next_cookie;
+            }
+            if eof {
+                assert!(page > 0, "fixture must span multiple pages");
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "directory listing did not reach EOF");
+        assert_eq!(found, expected, "directory entries were lost");
+    }
+}
+
 pub async fn fsstat_root(ctx: &mut TestContext, _subdir: PathBuf, _subdir_fh: nfs_fh3) {
     let root_fh = ctx.root_fh();
     let fsstat_resok = ctx

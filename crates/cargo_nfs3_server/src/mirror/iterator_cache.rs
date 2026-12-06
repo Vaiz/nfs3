@@ -3,15 +3,26 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use nfs3_server::vfs::FileHandleU64;
+use nfs3_server::vfs::{DirEntry, FileHandleU64};
 use tokio::fs::ReadDir;
 
 /// Cache entry for iterator state with the actual `ReadDir` object
 #[derive(Debug)]
-pub struct CachedIteratorInfo {
-    pub cookie: u64,
-    pub cached_at: Instant,
-    pub read_dir: ReadDir,
+pub(crate) struct CachedIteratorInfo {
+    pub(crate) cookie: u64,
+    /// Position before `last_entry`, which may have exceeded the response size limit.
+    pub(crate) previous_cookie: u64,
+    pub(crate) last_entry: Option<DirEntry>,
+    pub(crate) cached_at: Instant,
+    pub(crate) read_dir: ReadDir,
+}
+
+impl CachedIteratorInfo {
+    pub(crate) fn record_entry(&mut self, entry: DirEntry) {
+        self.previous_cookie = self.cookie;
+        self.cookie = entry.cookie;
+        self.last_entry = Some(entry);
+    }
 }
 
 /// Simple iterator cache that tracks valid iterator positions
@@ -45,26 +56,34 @@ impl IteratorCache {
     }
 
     /// Check if an iterator position is cached and remove it if so
-    pub fn pop_state(&self, dir_id: FileHandleU64, cookie: u64) -> Option<CachedIteratorInfo> {
+    pub(crate) fn pop_state(
+        &self,
+        dir_id: FileHandleU64,
+        cookie: u64,
+    ) -> Option<CachedIteratorInfo> {
         let mut cache = self.cache.write().expect("lock is poisoned");
 
         cache.get_mut(&dir_id).and_then(|iterators| {
             iterators
                 .iter()
-                .position(|info| info.cookie == cookie)
+                .position(|info| {
+                    info.cookie == cookie
+                        || (info.previous_cookie == cookie && info.last_entry.is_some())
+                })
                 .map(|index| iterators.swap_remove(index))
         })
     }
 
     /// Cache an iterator state with `ReadDir` object
-    pub fn cache_state(&self, dir_id: FileHandleU64, cookie: u64, read_dir: ReadDir, now: Instant) {
+    pub(crate) fn cache_state(
+        &self,
+        dir_id: FileHandleU64,
+        mut info: CachedIteratorInfo,
+        now: Instant,
+    ) {
         let mut cache = self.cache.write().expect("lock is poisoned");
 
-        let info = CachedIteratorInfo {
-            cookie,
-            cached_at: now,
-            read_dir,
-        };
+        info.cached_at = now;
 
         cache.entry(dir_id).or_default().push(info);
         self.trim_cache_for_dir(&mut cache, dir_id);

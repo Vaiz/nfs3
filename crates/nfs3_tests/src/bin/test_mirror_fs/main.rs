@@ -102,6 +102,7 @@ async fn run_readonly_tests() {
     test!(ctx, readonly::readdir_empty_directory);
     test!(ctx, readonly::readdir_many_files);
     test!(ctx, readonly::readdirplus_basic);
+    test!(ctx, readonly::directory_pagination);
 
     println!();
     println!("  Filesystem Info");
