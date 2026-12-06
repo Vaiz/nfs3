@@ -13,15 +13,29 @@ use active_directory::ActiveDirectory;
 use super::{DirectoryCursor, Fs};
 use crate::string_ext::IntoOsString;
 
-/// Implements the `ReadDirIterator` and `ReadDirPlusIterator` traits for the mirror filesystem.
 #[derive(Debug)]
-pub(super) enum MirrorFsIterator<'a> {
+enum MirrorFsIterator<'a> {
     Replay(ActiveDirectory<'a>, DirEntry),
     Reading(ActiveDirectory<'a>),
     Finished,
 }
 
 impl<'a> MirrorFsIterator<'a> {
+    async fn take_next(&mut self) -> NextResult<(ActiveDirectory<'a>, DirEntry)> {
+        match mem::replace(self, Self::Finished) {
+            Self::Replay(directory, entry) => NextResult::Ok((directory, entry)),
+            Self::Reading(directory) => directory.next().await,
+            Self::Finished => NextResult::Eof,
+        }
+    }
+}
+
+/// Implements the `ReadDirIterator` and `ReadDirPlusIterator` traits for the mirror filesystem.
+/// Returns a resumable directory to the cache when a bounded reply stops reading.
+#[derive(Debug)]
+pub(super) struct CachedIterator<'a>(MirrorFsIterator<'a>);
+
+impl<'a> CachedIterator<'a> {
     pub(super) fn new(
         fs: &'a Fs,
         dirid: FileHandleU64,
@@ -36,40 +50,46 @@ impl<'a> MirrorFsIterator<'a> {
             .filter(|(before, _)| *before == cookie)
             .map(|(_, entry)| entry.clone());
         let directory = ActiveDirectory::new(fs, dirid, dir_path, cursor);
-        match replay {
-            Some(entry) => Self::Replay(directory, entry),
-            None => Self::Reading(directory),
+        Self(match replay {
+            Some(entry) => MirrorFsIterator::Replay(directory, entry),
+            None => MirrorFsIterator::Reading(directory),
+        })
+    }
+}
+
+impl Drop for CachedIterator<'_> {
+    fn drop(&mut self) {
+        match mem::replace(&mut self.0, MirrorFsIterator::Finished) {
+            MirrorFsIterator::Reading(directory) | MirrorFsIterator::Replay(directory, _) => {
+                directory.cache();
+            }
+            MirrorFsIterator::Finished => {}
         }
     }
 }
 
-impl ReadDirIterator for MirrorFsIterator<'_> {
+impl ReadDirIterator for CachedIterator<'_> {
     async fn next(&mut self) -> NextResult<DirEntry> {
-        let (directory, entry) = match mem::replace(self, Self::Finished) {
-            Self::Replay(directory, entry) => (directory, entry),
-            Self::Reading(mut directory) => match directory.next().await {
-                NextResult::Ok(entry) => (directory, entry),
-                NextResult::Err(e) => return NextResult::Err(e),
-                NextResult::Eof => return NextResult::Eof,
-            },
-            Self::Finished => return NextResult::Eof,
-        };
-        *self = Self::Reading(directory);
-        NextResult::Ok(entry)
+        match self.0.take_next().await {
+            NextResult::Ok((directory, entry)) => {
+                self.0 = MirrorFsIterator::Reading(directory);
+                NextResult::Ok(entry)
+            }
+            NextResult::Err(e) => NextResult::Err(e),
+            NextResult::Eof => NextResult::Eof,
+        }
     }
 }
 
-impl ReadDirPlusIterator<FileHandleU64> for MirrorFsIterator<'_> {
+impl ReadDirPlusIterator<FileHandleU64> for CachedIterator<'_> {
     async fn next(&mut self) -> NextResult<DirEntryPlus<FileHandleU64>> {
-        let entry = match ReadDirIterator::next(self).await {
+        let (directory, entry) = match self.0.take_next().await {
             NextResult::Ok(entry) => entry,
             NextResult::Eof => return NextResult::Eof,
             NextResult::Err(e) => return NextResult::Err(e),
         };
-        let Self::Reading(directory) = self else {
-            unreachable!("a returned entry leaves the iterator in the reading state");
-        };
-        let path = directory.path.join(entry.name.as_os_str());
+        let path = directory.path().join(entry.name.as_os_str());
+        self.0 = MirrorFsIterator::Reading(directory);
         let attributes = tokio::fs::symlink_metadata(&path)
             .await
             .inspect_err(|error| {

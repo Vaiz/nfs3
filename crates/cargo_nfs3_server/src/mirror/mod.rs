@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use directory_cursor::DirectoryCursor;
-use iterator::MirrorFsIterator;
+use iterator::CachedIterator;
 use iterator_cache::IteratorCache;
 use nfs3_server::fs_util::{metadata_to_fattr3, path_setattr};
 use nfs3_server::nfs3_types::nfs3::{
@@ -82,7 +82,7 @@ impl Fs {
         &self,
         dirid: FileHandleU64,
         cookie: u64,
-    ) -> Result<MirrorFsIterator<'_>, nfsstat3> {
+    ) -> Result<CachedIterator<'_>, nfsstat3> {
         let dir_path = self.path(dirid)?;
         let cursor = if cookie == 0 {
             let metadata = tokio::fs::symlink_metadata(&dir_path)
@@ -105,7 +105,7 @@ impl Fs {
                 nfsstat3::NFS3ERR_BAD_COOKIE
             })?
         };
-        Ok(MirrorFsIterator::new(self, dirid, dir_path, cursor, cookie))
+        Ok(CachedIterator::new(self, dirid, dir_path, cursor, cookie))
     }
 }
 
@@ -674,7 +674,7 @@ mod tests {
         // Use an unknown parent so the next entry's handle lookup fails.
         let cursor = fs.iterator_cache.take(root, first.cookie).unwrap();
         let unknown = FileHandleU64::new(u64::MAX);
-        let mut iter = MirrorFsIterator::new(&fs, unknown, dir.path().into(), cursor, first.cookie);
+        let mut iter = CachedIterator::new(&fs, unknown, dir.path().into(), cursor, first.cookie);
         assert!(matches!(
             ReadDirIterator::next(&mut iter).await,
             NextResult::Err(nfsstat3::NFS3ERR_BADHANDLE)
