@@ -107,6 +107,21 @@ This project follows strict code quality standards:
 - **Design for the workspace**: the crates are tightly coupled. Shape APIs around their real callers here, not hypothetical general-purpose ones.
 - **Expose capabilities, not structure**: return a trait or plain type (`impl Buf`, `Bytes`) rather than internal layout (chunk lists, fields).
 - **Simplicity over micro-optimisation**: don't add lazy initialisation, special cases or extra state to save a tiny allocation or copy. Do it only if a measurement shows the benefit.
+- **Trace real control flow**: verify callers before introducing cancellation,
+  retry, or reuse machinery. Distinguish cancelling an operation from cancelling
+  its owning request; do not design for hypothetical reuse that callers never perform.
+- **Resolve known decisions early**: prefer selecting behavior at initialization
+  when the inputs already determine it. Avoid retaining inputs or adding state
+  machines just to repeat that decision during each operation.
+- **Respect error contracts**: if an error terminates an operation and invalidates
+  its iterator or cursor, discard that state rather than caching it for reuse.
+  Preserve existing optional-result semantics and failure diagnostics.
+- **Compare designs concretely**: explain the actual failure a design prevents
+  relative to the alternative. If both are correct, compare their code and state
+  requirements instead of claiming one is inherently safer.
+- **Review the requirements, not the score**: seek actionable findings against
+  real behavior. A high review rating does not replace checking simplicity,
+  caller contracts, or compliance with these instructions.
 
 ### 6. Documentation Placement and Audience
 
@@ -117,6 +132,8 @@ This project follows strict code quality standards:
 - The CLI README is for users running the binary: document flags, operational
   limits, and observable behavior. Library READMEs are for developers integrating
   the crate: explain the overall usage and configuration model.
+  Do not put protocol-client implementation advice in the CLI README, such as
+  which cookies to send or how a client should retry a request.
 - Put method signatures, parameter semantics, return values, and implementer
   obligations in rustdoc on the relevant API, not in README paragraphs.
 - Do not add a README paragraph merely because an API changed. Describe breaking
@@ -129,6 +146,10 @@ This project follows strict code quality standards:
   that document for its intended reader.
 
 ### 7. Common Patterns
+
+- After completing and validating requested changes, commit and push the current
+  session branch unless the user explicitly asks otherwise. Keep the linked PR
+  description accurate; do not leave completed work only in the local worktree.
 
 #### Checking Project Health
 ```
