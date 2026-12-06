@@ -43,12 +43,8 @@ impl IteratorCache {
     }
 
     pub(super) fn next_cookie(&self) -> u64 {
-        loop {
-            let cookie = self.next_cookie.fetch_add(1, Ordering::Relaxed);
-            if cookie != 0 {
-                return cookie;
-            }
-        }
+        // Starts at 1; wraparound takes over 584,000 years at a million cookies per second.
+        self.next_cookie.fetch_add(1, Ordering::Relaxed)
     }
 
     pub(super) fn take(&self, dir: FileHandleU64, cookie: u64) -> Option<DirectoryCursor> {
