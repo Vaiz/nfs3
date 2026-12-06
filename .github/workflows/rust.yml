@@ -111,7 +111,8 @@ jobs:
         toolchain: ${{ steps.msrv.outputs.msrv }}
 
     - name: Build
-      run: cargo +${{ steps.msrv.outputs.msrv }} build --locked --verbose
+      # Test and benchmark dependencies require the newer development toolchain.
+      run: cargo +${{ steps.msrv.outputs.msrv }} build --locked --verbose --workspace --all-features
 
   code_guidelines:
     runs-on: ubuntu-latest

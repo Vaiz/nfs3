@@ -7,7 +7,7 @@ use nfs3_server::vfs::FileHandleU64;
 
 use super::DirectoryCursor;
 
-const RETENTION: Duration = Duration::from_mins(1);
+const RETENTION: Duration = Duration::from_secs(60);
 const MAX_PER_DIRECTORY: usize = 20;
 
 type IdleCursors = VecDeque<(Instant, DirectoryCursor)>;
