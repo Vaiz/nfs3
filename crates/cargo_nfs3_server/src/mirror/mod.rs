@@ -10,7 +10,7 @@ mod symbols_cache;
 use std::future::ready;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use iterator::MirrorFsIterator;
@@ -127,13 +127,7 @@ impl Fs {
                 .await
                 .map_err(|_io_error| nfsstat3::NFS3ERR_IO)?;
             let base = self.iterator_cache.generate_base_cookie();
-            Ok(CachedIteratorInfo {
-                read_dir,
-                cookie: base,
-                previous_cookie: base,
-                last_entry: None,
-                cached_at: Instant::now(),
-            })
+            Ok(CachedIteratorInfo::new(read_dir, base))
         } else if let Some(cached_info) = self.iterator_cache.pop_state(dirid, cookie) {
             debug!(
                 "Reusing cached ReadDir for directory: {} at cookie: {cookie}",
@@ -679,6 +673,23 @@ mod tests {
         let mut tail = fs.readdirplus(&root, entry.cookie).await.unwrap();
         assert!(matches!(tail.next().await, NextResult::Ok(_)));
         assert!(matches!(tail.next().await, NextResult::Eof));
+    }
+
+    #[tokio::test]
+    async fn readdir_skips_pending_replay_when_resuming_at_latest_cookie() {
+        let (_temp_dir, fs, root) = create_test_fs_with_files(&["first", "second"]).await;
+        let mut iter = fs.readdir(&root, 0).await.unwrap();
+        let NextResult::Ok(first) = iter.next().await else {
+            panic!("expected first entry");
+        };
+        let NextResult::Ok(last) = iter.next().await else {
+            panic!("expected last entry");
+        };
+        drop(iter);
+
+        drop(fs.readdirplus(&root, first.cookie).await.unwrap());
+        let mut resumed = fs.readdir(&root, last.cookie).await.unwrap();
+        assert!(matches!(resumed.next().await, NextResult::Eof));
     }
 
     #[tokio::test]

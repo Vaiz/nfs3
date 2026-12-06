@@ -12,13 +12,13 @@ use tracing::debug;
 use super::{CachedIteratorInfo, IteratorCache, SymbolsCache};
 use crate::string_ext::FromOsString;
 
+/// Implements the `ReadDirIterator` and `ReadDirPlusIterator` traits for the mirror filesystem.
 #[derive(Debug)]
 pub(crate) struct MirrorFsIterator {
     root_path: PathBuf,
     cache: Arc<SymbolsCache>,
     dirid: FileHandleU64,
     state: Option<CachedIteratorInfo>,
-    pending_entry: Option<DirEntry>,
     /// Direct reference to the iterator cache for Drop implementation
     iterator_cache: Arc<IteratorCache>,
 }
@@ -32,21 +32,12 @@ impl MirrorFsIterator {
         mut state: CachedIteratorInfo,
         cookie: u64,
     ) -> Self {
-        let cookie = if cookie == 0 { state.cookie } else { cookie };
-        let pending_entry = if cookie == state.cookie {
-            None
-        } else {
-            state.last_entry.take()
-        };
-        state.cookie = cookie;
-        state.previous_cookie = cookie;
-        state.last_entry = None;
+        state.resume(cookie);
         Self {
             root_path,
             cache,
             dirid,
             state: Some(state),
-            pending_entry,
             iterator_cache,
         }
     }
@@ -57,8 +48,7 @@ impl MirrorFsIterator {
             return NextResult::Eof;
         };
 
-        if let Some(entry) = self.pending_entry.take() {
-            state.record_entry(entry.clone());
+        if let Some(entry) = state.replay_entry() {
             return NextResult::Ok(entry);
         }
 
@@ -77,7 +67,7 @@ impl MirrorFsIterator {
                 let entry = DirEntry {
                     fileid: handle.as_u64(),
                     name: FromOsString::from_os_string(name),
-                    cookie: state.cookie + 1,
+                    cookie: state.cookie() + 1,
                 };
                 state.record_entry(entry.clone());
 
@@ -94,15 +84,11 @@ impl MirrorFsIterator {
 
 impl Drop for MirrorFsIterator {
     fn drop(&mut self) {
-        if let Some(mut state) = self.state.take() {
-            // The bounded response can reject the last yielded entry after reading it.
-            if let Some(entry) = self.pending_entry.take() {
-                state.record_entry(entry);
-            }
+        if let Some(state) = self.state.take() {
             debug!(
                 "Cached iterator state for dir_id: {} at cookie: {:#018x}",
                 self.dirid.as_u64(),
-                state.cookie
+                state.cookie()
             );
             self.iterator_cache
                 .cache_state(self.dirid, state, Instant::now());
