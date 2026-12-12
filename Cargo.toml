@@ -43,7 +43,7 @@ tracing-appender = "0.2.3"
 tracing-subscriber = "0.3.20"
 tempfile = "3"
 uuid = { version = "1", default-features = false }
-windows-sys = "0.61"
+windows-sys = "0.101"
 
 # https://microsoft.github.io/rust-guidelines/guidelines/universal/#clippy-lints
 [workspace.lints.clippy]
