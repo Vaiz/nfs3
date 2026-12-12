@@ -4,6 +4,7 @@
 )]
 
 mod directory_cursor;
+mod file_cache;
 mod iterator;
 mod iterator_cache;
 mod symbols_cache;
@@ -14,6 +15,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use directory_cursor::DirectoryCursor;
+use file_cache::FileCache;
 use iterator::CachedIterator;
 use iterator_cache::IteratorCache;
 use nfs3_server::fs_util::{metadata_to_fattr3, path_setattr};
@@ -26,8 +28,8 @@ use nfs3_server::vfs::{
     VFSCapabilities,
 };
 use symbols_cache::SymbolsCache;
-use tokio::fs::{DirBuilder, File};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
+use tokio::fs::DirBuilder;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tracing::debug;
 
 use crate::string_ext::{FromOsString, IntoOsString};
@@ -36,6 +38,7 @@ use crate::string_ext::{FromOsString, IntoOsString};
 pub struct Fs {
     root: PathBuf,
     cache: SymbolsCache,
+    file_cache: FileCache,
     iterator_cache: Arc<IteratorCache>,
 }
 
@@ -47,6 +50,7 @@ impl Fs {
         Self {
             root,
             cache,
+            file_cache: FileCache::default(),
             iterator_cache: IteratorCache::new(),
         }
     }
@@ -54,28 +58,6 @@ impl Fs {
     fn path(&self, id: FileHandleU64) -> Result<PathBuf, nfsstat3> {
         let relative_path = self.cache.handle_to_path(id)?;
         Ok(self.root.join(relative_path))
-    }
-
-    async fn read(
-        &self,
-        path: PathBuf,
-        start: u64,
-        count: u32,
-    ) -> std::io::Result<(Vec<u8>, bool)> {
-        let mut f = File::open(&path).await?;
-        let len = f.metadata().await?.len();
-        if start >= len || count == 0 {
-            return Ok((Vec::new(), start >= len));
-        }
-
-        let count = u64::from(count).min(len - start);
-        f.seek(SeekFrom::Start(start)).await?;
-
-        let mut reader = f.take(count);
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf).await?;
-
-        Ok((buf, reader.limit() > 0 || start + count == len))
     }
 
     async fn get_or_create_iterator(
@@ -131,9 +113,20 @@ impl NfsReadFileSystem for Fs {
 
     async fn getattr(&self, id: &Self::Handle) -> Result<fattr3, nfsstat3> {
         let path = self.path(*id)?;
-        let metadata = tokio::fs::symlink_metadata(&path)
-            .await
-            .map_err(map_io_error)?;
+        let metadata = match tokio::fs::symlink_metadata(&path).await {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    // Do not serve the old file after observing a local unlink.
+                    self.file_cache
+                        .lock_for_invalidation()
+                        .await
+                        .invalidate(*id)
+                        .await;
+                }
+                return Err(map_io_error(error));
+            }
+        };
 
         Ok(metadata_to_fattr3(id.as_u64(), &metadata))
     }
@@ -144,8 +137,10 @@ impl NfsReadFileSystem for Fs {
         offset: u64,
         count: u32,
     ) -> Result<(Bytes, bool), nfsstat3> {
-        let path = self.path(*id)?;
-        let (data, eof) = self.read(path, offset, count).await.map_err(map_io_error)?;
+        let (data, eof) = self
+            .file_cache
+            .read(*id, || self.path(*id), offset, count)
+            .await?;
         Ok((data.into(), eof))
     }
 
@@ -343,16 +338,18 @@ impl NfsFileSystem for Fs {
         let dir_path = self.path(*dirid)?;
         let file_path = dir_path.join(filename.as_os_str());
 
-        // Check if it's a file or directory
-        async {
-            let metadata = tokio::fs::symlink_metadata(&file_path).await?;
-            if metadata.is_dir() {
-                tokio::fs::remove_dir(&file_path).await
-            } else {
-                tokio::fs::remove_file(&file_path).await
+        let guard = self.file_cache.lock_for_invalidation().await;
+        let metadata = tokio::fs::symlink_metadata(&file_path)
+            .await
+            .map_err(map_io_error)?;
+        if metadata.is_dir() {
+            tokio::fs::remove_dir(&file_path).await
+        } else {
+            if let Some(handle) = self.cache.get_by_id(*dirid, filename.as_os_str())? {
+                guard.invalidate(handle).await;
             }
+            tokio::fs::remove_file(&file_path).await
         }
-        .await
         .map_err(map_io_error)
     }
 
@@ -382,13 +379,17 @@ impl NfsFileSystem for Fs {
             return Ok(());
         }
 
-        // Check source exists
+        let guard = self.file_cache.lock_for_invalidation().await;
         let from_metadata = tokio::fs::symlink_metadata(&from_path)
             .await
             .map_err(map_io_error)?;
+        let to_metadata = match tokio::fs::symlink_metadata(&to_path).await {
+            Ok(metadata) => Some(metadata),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(map_io_error(error)),
+        };
 
-        // Check if target exists
-        if let Ok(to_metadata) = tokio::fs::symlink_metadata(&to_path).await {
+        if let Some(to_metadata) = &to_metadata {
             // Both must be compatible types
             if from_metadata.is_dir() != to_metadata.is_dir() {
                 return Err(nfsstat3::NFS3ERR_EXIST);
@@ -403,20 +404,23 @@ impl NfsFileSystem for Fs {
             }
         }
 
-        // Perform the rename
+        if let Some(handle) = self.cache.get_by_id(*from_dirid, from_name)? {
+            guard.invalidate(handle).await;
+        }
+        // A locally unlinked destination can still have a cached descriptor.
+        if let Some(handle) = self.cache.get_by_id(*to_dirid, to_name)? {
+            guard.invalidate(handle).await;
+        }
+        if to_metadata.as_ref().is_some_and(std::fs::Metadata::is_dir) {
+            guard.invalidate_dir(&to_path).await;
+        }
+        if from_metadata.is_dir() {
+            guard.invalidate_dir(&from_path).await;
+        }
+
         tokio::fs::rename(&from_path, &to_path)
             .await
-            .map_err(map_io_error)?;
-
-        // Invalidate cache entries
-        let _ = self
-            .cache
-            .lookup_by_id(*from_dirid, from_filename.as_os_str(), false);
-        let _ = self
-            .cache
-            .lookup_by_id(*to_dirid, to_filename.as_os_str(), false);
-
-        Ok(())
+            .map_err(map_io_error)
     }
 
     async fn symlink<'a>(
@@ -549,6 +553,115 @@ mod tests {
             assert_eq!(data.as_ref(), b"");
             assert_eq!(eof, expected_eof, "offset={offset}, count={count}");
         }
+    }
+
+    #[tokio::test]
+    async fn read_after_remove_and_recreate() {
+        let (temp_dir, fs, root) = create_test_fs_with_files(&["file"]).await;
+        let name = b"file".as_slice().into();
+        let handle = fs.lookup(&root, &name).await.unwrap();
+        assert_eq!(fs.read(&handle, 0, 64).await.unwrap().0, b"content"[..]);
+
+        fs.remove(&root, &name).await.unwrap();
+        assert_eq!(fs.read(&handle, 0, 64).await, Err(nfsstat3::NFS3ERR_NOENT));
+        fs::write(temp_dir.path().join("file"), b"new")
+            .await
+            .unwrap();
+        assert_eq!(fs.read(&handle, 0, 64).await.unwrap().0, b"new"[..]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_after_remove_and_recreate_symlink() {
+        let (temp_dir, fs, root) = create_test_fs_with_files(&["old", "new"]).await;
+        let link = temp_dir.path().join("link");
+        fs::write(temp_dir.path().join("new"), b"new")
+            .await
+            .unwrap();
+        fs::symlink("old", &link).await.unwrap();
+        let name = b"link".as_slice().into();
+        let handle = fs.lookup(&root, &name).await.unwrap();
+        assert_eq!(fs.read(&handle, 0, 64).await.unwrap().0, b"content"[..]);
+
+        fs.remove(&root, &name).await.unwrap();
+        fs::symlink("new", &link).await.unwrap();
+        assert_eq!(fs.read(&handle, 0, 64).await.unwrap().0, b"new"[..]);
+    }
+
+    #[tokio::test]
+    async fn read_after_rename_over_cached_target() {
+        assert_read_after_rename(false).await;
+    }
+
+    #[tokio::test]
+    async fn read_after_rename_to_locally_removed_target() {
+        assert_read_after_rename(true).await;
+    }
+
+    async fn assert_read_after_rename(remove_target_locally: bool) {
+        let (temp_dir, fs, root) = create_test_fs_with_files(&["source", "target"]).await;
+        let target_path = temp_dir.path().join("target");
+        fs::write(&target_path, b"old").await.unwrap();
+        let from = b"source".as_slice().into();
+        let to = b"target".as_slice().into();
+        let source = fs.lookup(&root, &from).await.unwrap();
+        let target = fs.lookup(&root, &to).await.unwrap();
+        assert_eq!(fs.read(&source, 0, 64).await.unwrap().0, b"content"[..]);
+        assert_eq!(fs.read(&target, 0, 64).await.unwrap().0, b"old"[..]);
+
+        if remove_target_locally {
+            fs::remove_file(target_path).await.unwrap();
+        }
+        fs.rename(&root, &from, &root, &to).await.unwrap();
+        assert_eq!(fs.read(&source, 0, 64).await, Err(nfsstat3::NFS3ERR_NOENT));
+        assert_eq!(fs.read(&target, 0, 64).await.unwrap().0, b"content"[..]);
+    }
+
+    #[tokio::test]
+    async fn read_after_rename_parent_directory() {
+        let (temp_dir, fs, root) = create_test_fs_with_files(&[]).await;
+        let parent = temp_dir.path().join("parent");
+        fs::create_dir(&parent).await.unwrap();
+        fs::write(parent.join("file"), b"nested").await.unwrap();
+        let from = b"parent".as_slice().into();
+        let to = b"renamed".as_slice().into();
+        let name = b"file".as_slice().into();
+        let dir = fs.lookup(&root, &from).await.unwrap();
+        let old = fs.lookup(&dir, &name).await.unwrap();
+        assert_eq!(fs.read(&old, 0, 64).await.unwrap().0, b"nested"[..]);
+
+        fs.rename(&root, &from, &root, &to).await.unwrap();
+        assert_eq!(fs.read(&old, 0, 64).await, Err(nfsstat3::NFS3ERR_NOENT));
+        let dir = fs.lookup(&root, &to).await.unwrap();
+        let new = fs.lookup(&dir, &name).await.unwrap();
+        assert_eq!(fs.read(&new, 0, 64).await.unwrap().0, b"nested"[..]);
+    }
+
+    #[tokio::test]
+    async fn cached_read_sees_writes_and_truncation() {
+        let (_temp_dir, fs, root) = create_test_fs_with_files(&["file"]).await;
+        let name = b"file".as_slice().into();
+        let handle = fs.lookup(&root, &name).await.unwrap();
+        assert_eq!(fs.read(&handle, 0, 64).await.unwrap().0, b"content"[..]);
+
+        let data = Bytes::from_static(b"updated!");
+        fs.write(&handle, 0, data.clone(), stable_how::FILE_SYNC)
+            .await
+            .unwrap();
+        assert_eq!(fs.read(&handle, 0, 64).await, Ok((data, true)));
+        fs.setattr(
+            &handle,
+            sattr3 {
+                size: set_size3::Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fs.read(&handle, 0, 64).await,
+            Ok((Bytes::from_static(b"up"), true))
+        );
     }
 
     #[tokio::test]
