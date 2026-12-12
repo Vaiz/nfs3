@@ -26,6 +26,11 @@ struct SymbolsCacheInner {
 }
 
 impl SymbolsCacheInner {
+    fn lookup_existing(&self, parent: &SymbolsPath, name: &OsStr) -> Option<FileHandleU64> {
+        let symbol = self.symbols.get(name)?;
+        self.path_to_id.get(&parent.join(symbol)).copied()
+    }
+
     fn lookup(
         &mut self,
         root: &std::path::Path,
@@ -133,6 +138,19 @@ impl SymbolsCache {
         self.lookup(&parent, name, check_path)
     }
 
+    pub(super) fn get_by_id(
+        &self,
+        parent_id: FileHandleU64,
+        name: &OsStr,
+    ) -> Result<Option<FileHandleU64>, nfsstat3> {
+        let inner = self.inner.read().expect("lock is poisoned");
+        let parent = inner
+            .id_to_path
+            .get(&parent_id)
+            .ok_or(nfsstat3::NFS3ERR_BADHANDLE)?;
+        Ok(inner.lookup_existing(parent, name))
+    }
+
     /// To avoid cache thrashing, we only insert the new entry if object exists
     pub fn lookup(
         &self,
@@ -144,5 +162,33 @@ impl SymbolsCache {
             .write()
             .expect("lock is poisoned")
             .lookup(&self.root, parent, name, check_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_by_id_only_returns_existing_handles() {
+        let cache = SymbolsCache::new(PathBuf::new());
+        let root = SymbolsCache::ROOT_ID;
+        let name = OsStr::new("file");
+        let dir = cache.lookup_by_id(root, OsStr::new("dir"), false).unwrap();
+        let file = cache.lookup_by_id(dir, name, false).unwrap();
+
+        assert_eq!(cache.get_by_id(dir, name), Ok(Some(file)));
+        assert_eq!(cache.get_by_id(root, name), Ok(None));
+        assert_eq!(cache.get_by_id(root, OsStr::new("unknown")), Ok(None));
+        assert_eq!(
+            cache.get_by_id(FileHandleU64::new(0), name),
+            Err(nfsstat3::NFS3ERR_BADHANDLE)
+        );
+
+        let inner = cache.inner.read().unwrap();
+        assert_eq!(inner.symbols.len(), 2);
+        assert_eq!(inner.path_to_id.len(), 3);
+        assert_eq!(inner.id_to_path.len(), 3);
+        assert_eq!(inner.next_id.load(Ordering::Relaxed), file.as_u64() + 1);
     }
 }

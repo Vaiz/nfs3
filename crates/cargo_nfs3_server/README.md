@@ -19,6 +19,10 @@ closes the connection if a record exceeds the cap.
 The CLI serves at most **1 MiB** per NFS READ request, as reported by FSINFO.
 Clients can continue a partial read at the next offset.
 
+Directory exports cache read-only file handles for up to **5 seconds**. If a
+local process replaces a file rather than updating it in place, NFS reads may
+continue to see the old file until its handle expires.
+
 ## Usage
 
 ### Installation

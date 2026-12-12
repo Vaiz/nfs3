@@ -23,6 +23,10 @@ impl SymbolsTable {
         self.table.intern(name).expect("symbols table full")
     }
 
+    pub(super) fn get(&self, name: &OsStr) -> Option<Symbol> {
+        self.table.check_interned(name)
+    }
+
     pub fn resolve_path(&self, path: &SymbolsPath) -> PathBuf {
         let mut path_buf = PathBuf::new();
         for symbol in path.symbols() {

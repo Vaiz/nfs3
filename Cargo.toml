@@ -32,6 +32,7 @@ intaglio = "1.13.3"
 jiff = { version = "1.0.1", default-features = false, features = ["std"] }
 libc = "0.2"
 metabench = "0.3.0"
+moka = { version = "0.12.16", features = ["future"] }
 proc-macro2 = "1.0.95"
 quote = "1.0.40"
 socket2 = "0.6"
