@@ -109,9 +109,8 @@ impl OpenFile {
                 eof: offset >= len,
             });
         }
-        let to_read = u64::from(count).min(len - offset);
-        let target_len = usize::try_from(to_read)
-            .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
+        let to_read = count.min(u32::try_from(len - offset).unwrap_or(u32::MAX));
+        let target_len = to_read as usize;
         let mut buf = vec![0; target_len];
         let total = read_exact_or_eof(&self.0.file, &mut buf, offset)?;
         buf.truncate(total);

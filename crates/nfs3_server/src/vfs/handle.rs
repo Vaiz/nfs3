@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use nfs3_types::nfs3::{NFS3_FHSIZE, nfs_fh3, nfsstat3, writeverf3};
 use nfs3_types::xdr_codec::BoundedOpaque;
 
@@ -193,28 +195,14 @@ impl FileHandleConverter {
     where
         FH: FileHandle,
     {
-        self.check_handle(id)?;
-
-        FH::from_bytes(&id.data[GENERATION_SIZE..]).ok_or(nfsstat3::NFS3ERR_BADHANDLE)
-    }
-
-    fn check_handle(&self, id: &nfs_fh3) -> Result<(), nfsstat3> {
-        if id.data.len() < GENERATION_SIZE {
-            return Err(nfsstat3::NFS3ERR_BADHANDLE);
-        }
-        if id.data[..GENERATION_SIZE] == self.generation_number_le {
-            Ok(())
-        } else {
-            let id_gen = u64::from_le_bytes(
-                id.data[..GENERATION_SIZE]
-                    .try_into()
-                    .map_err(|_length_error| nfsstat3::NFS3ERR_BADHANDLE)?,
-            );
-            if id_gen < self.generation_number {
-                Err(nfsstat3::NFS3ERR_STALE)
-            } else {
-                Err(nfsstat3::NFS3ERR_BADHANDLE)
-            }
+        let (generation, payload) = id
+            .data
+            .split_first_chunk::<GENERATION_SIZE>()
+            .ok_or(nfsstat3::NFS3ERR_BADHANDLE)?;
+        match u64::from_le_bytes(*generation).cmp(&self.generation_number) {
+            Ordering::Equal => FH::from_bytes(payload).ok_or(nfsstat3::NFS3ERR_BADHANDLE),
+            Ordering::Less => Err(nfsstat3::NFS3ERR_STALE),
+            Ordering::Greater => Err(nfsstat3::NFS3ERR_BADHANDLE),
         }
     }
 

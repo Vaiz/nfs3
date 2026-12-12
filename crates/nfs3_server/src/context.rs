@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
 use derive_where::derive_where;
-use nfs3_types::mount::{MNTPATHLEN, dirpath};
-use nfs3_types::xdr_codec::BoundedOpaque;
 use tokio::sync::mpsc;
 
+use crate::export_path::ExportPath;
 use crate::transaction_tracker::TransactionTracker;
 use crate::vfs::NfsFileSystem;
 use crate::vfs::handle::FileHandleConverter;
@@ -16,26 +15,11 @@ pub struct RPCContext<T: NfsFileSystem> {
     #[derive_where(skip(Debug))]
     pub vfs: Arc<T>,
     pub mount_signal: Option<mpsc::Sender<bool>>,
-    pub(crate) export_path: dirpath<'static>,
+    pub(crate) export_path: ExportPath,
     pub transaction_tracker: Arc<TransactionTracker>,
     pub(crate) read_limit: u32,
     #[derive_where(skip(Debug))]
     pub(crate) file_handle_converter: FileHandleConverter,
-}
-
-pub(crate) fn normalized_export_path(name: &str) -> std::io::Result<dirpath<'static>> {
-    let name = name.trim_matches('/');
-    let len = name.len() + 1;
-    if len > MNTPATHLEN {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("export path is {len} bytes after normalization; maximum is {MNTPATHLEN}"),
-        ));
-    }
-    let path = format!("/{name}");
-    BoundedOpaque::try_from_bytes(path.into_bytes().into())
-        .map(dirpath)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))
 }
 
 pub(crate) async fn root_read_limit(vfs: &impl NfsFileSystem) -> std::io::Result<u32> {
@@ -58,7 +42,7 @@ where
             client_addr: "localhost".to_owned(),
             vfs,
             mount_signal: None,
-            export_path: normalized_export_path(export_name)?,
+            export_path: ExportPath::try_new(export_name)?,
             transaction_tracker: Arc::new(TransactionTracker::new(
                 std::time::Duration::from_secs(60),
                 256,
