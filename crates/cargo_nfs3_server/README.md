@@ -19,6 +19,16 @@ closes the connection if a record exceeds the cap.
 The CLI serves at most **1 MiB** per NFS READ request, as reported by FSINFO.
 Clients can continue a partial read at the next offset.
 
+Directory exports cache read-only handles to regular files for **5 seconds**
+of inactivity before they become eligible for eviction; reads refresh that
+timeout even if an idle handle is still cached. Periodic cleanup can leave an
+unused handle open for about 7.5 seconds, or longer if a read is still in progress.
+Before reusing a handle, reads compare the file's device, inode, permissions,
+ownership, and status-change time with their values at open on Unix, and use a
+best-effort metadata comparison on Windows. On Windows, local exclusive
+opens, directory renames, or deletion followed by recreation without POSIX
+delete semantics can briefly fail while the handle is still open.
+
 ## Usage
 
 ### Installation
