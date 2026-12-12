@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1](https://github.com/Vaiz/nfs3/compare/nfs3_server-v0.12.0...nfs3_server-v0.12.1) - 2026-12-12
+
+### Other
+
+- Bump windows-sys from 0.61.2 to 0.101.0 ([#221](https://github.com/Vaiz/nfs3/pull/221))
+
 ## [0.12.0](https://github.com/Vaiz/nfs3/compare/nfs3_server-v0.11.1...nfs3_server-v0.12.0) - 2026-12-06
 
 ### Added
