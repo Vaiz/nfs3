@@ -19,15 +19,20 @@ closes the connection if a record exceeds the cap.
 The CLI serves at most **1 MiB** per NFS READ request, as reported by FSINFO.
 Clients can continue a partial read at the next offset.
 
-Directory exports cache read-only handles to regular files for **5 seconds**
-of inactivity before they become eligible for eviction; reads refresh that
-timeout even if an idle handle is still cached. Periodic cleanup can leave an
-unused handle open for about 7.5 seconds, or longer if a read is still in progress.
-Before reusing a handle, reads compare the file's device, inode, permissions,
-ownership, and status-change time with their values at open on Unix, and use a
-best-effort metadata comparison on Windows. On Windows, local exclusive
-opens, directory renames, or deletion followed by recreation without POSIX
-delete semantics can briefly fail while the handle is still open.
+Directory exports cache read-only and read-write handles to regular files.
+A write can upgrade a read-only handle, and writes through it refresh the
+metadata used to validate reuse. On Unix, validation compares device, inode,
+permissions, ownership, and status-change time. Windows uses a best-effort
+metadata comparison that does not detect ACL-only changes.
+
+On Unix, a cached write handle can cause local execution of the file to fail
+with `ETXTBSY`. On Linux, it also delays `IN_CLOSE_WRITE` notifications. On Windows,
+opens without write sharing can fail while a write handle is open, and either
+kind of handle can block exclusive opens, directory renames, or deletion followed
+by recreation without POSIX delete semantics. These effects can persist as long
+as reads and writes keep a handle active. The **120-second** idle timeout and
+periodic cleanup can leave a handle open for about 180 seconds after its last use,
+or longer if an operation is still in progress.
 
 ## Usage
 
