@@ -12,7 +12,6 @@ mod symbols_cache;
 #[cfg(test)]
 mod tests;
 
-use std::future::ready;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,7 +30,7 @@ use nfs3_server::vfs::{
     FileHandleU64, NfsFileSystem, NfsReadFileSystem, ReadDirIterator, ReadDirPlusIterator,
     VFSCapabilities,
 };
-use open_file::{OpenFile, ReadOutcome, WriteOpen, WriteOutcome};
+use open_file::{FileOpen, OpenFile, WriteSync};
 use symbols_cache::SymbolsCache;
 use tokio::fs::DirBuilder;
 use tracing::debug;
@@ -132,19 +131,23 @@ impl NfsReadFileSystem for Fs {
     ) -> Result<(Bytes, bool), nfsstat3> {
         let id = *id;
         // Symbol handles are never remapped, and only resolved handles can be cached.
-        let entry = match self.file_cache.lookup(id) {
-            Lookup::Hit(occupied) => match occupied.file().read_if_same(offset, count).await {
-                Ok(ReadOutcome::Read(chunk)) => return Ok((chunk.data, chunk.eof)),
-                Ok(ReadOutcome::Stale) => occupied.evict_for_reopen(),
-                Err(error) => {
-                    occupied.remove();
-                    return Err(map_io_error(error));
+        let entry = match self.file_cache.lookup(id).await {
+            Lookup::Hit(occupied) => {
+                match occupied
+                    .read_if_same(offset, count)
+                    .await
+                    .map_err(map_io_error)?
+                {
+                    file_cache::HitRead::Read(chunk) => return Ok((chunk.data, chunk.eof)),
+                    file_cache::HitRead::Stale(entry) => entry,
                 }
-            },
+            }
             Lookup::Miss(entry) => entry,
         };
         let path = self.path(id)?;
-        let file = OpenFile::open_read(path).await.map_err(map_io_error)?;
+        let FileOpen::Opened(file) = OpenFile::open_read(path).await.map_err(map_io_error)? else {
+            return Err(nfsstat3::NFS3ERR_INVAL);
+        };
         let chunk = file.read(offset, count).await.map_err(map_io_error)?;
         entry.insert(&file);
         Ok((chunk.data, chunk.eof))
@@ -196,7 +199,16 @@ fn map_io_error(err: std::io::Error) -> nfsstat3 {
         ErrorKind::ReadOnlyFilesystem => nfsstat3::NFS3ERR_ROFS,
         ErrorKind::Unsupported => nfsstat3::NFS3ERR_NOTSUPP,
         ErrorKind::CrossesDevices => nfsstat3::NFS3ERR_XDEV,
+        ErrorKind::StorageFull => nfsstat3::NFS3ERR_NOSPC,
+        ErrorKind::QuotaExceeded => nfsstat3::NFS3ERR_DQUOT,
         _ => nfsstat3::NFS3ERR_IO,
+    }
+}
+
+const fn committed_stability(sync: WriteSync) -> stable_how {
+    match sync {
+        WriteSync::Deferred => stable_how::UNSTABLE,
+        WriteSync::Durable => stable_how::FILE_SYNC,
     }
 }
 
@@ -216,44 +228,43 @@ impl NfsFileSystem for Fs {
         id: &Self::Handle,
         offset: u64,
         data: Bytes,
-        _stable: stable_how,
+        stable: stable_how,
     ) -> Result<(fattr3, stable_how), nfsstat3> {
         let id = *id;
-        let entry = match self.file_cache.lookup_writable(id) {
-            Lookup::Hit(occupied) => match occupied.file().write_if_same(offset, &data).await {
-                Ok(WriteOutcome::Written(metadata)) => {
-                    return Ok((
-                        metadata_to_fattr3(id.as_u64(), &metadata),
-                        stable_how::FILE_SYNC,
-                    ));
+        let sync = match stable {
+            stable_how::UNSTABLE => WriteSync::Deferred,
+            stable_how::DATA_SYNC | stable_how::FILE_SYNC => WriteSync::Durable,
+        };
+        let entry = match self.file_cache.lookup_writable(id).await {
+            Lookup::Hit(occupied) => {
+                match occupied
+                    .write_if_same(offset, &data, sync)
+                    .await
+                    .map_err(map_io_error)?
+                {
+                    file_cache::HitWrite::Written(written) => {
+                        return Ok((
+                            metadata_to_fattr3(id.as_u64(), &written.metadata),
+                            committed_stability(written.sync),
+                        ));
+                    }
+                    file_cache::HitWrite::Stale(entry) => entry,
                 }
-                Ok(WriteOutcome::Stale) => occupied.evict_for_reopen(),
-                Err(error) => {
-                    occupied.remove();
-                    return Err(map_io_error(error));
-                }
-            },
+            }
             Lookup::Miss(entry) => entry,
         };
         let path = self.path(id)?;
-        let WriteOpen::Opened(file) = OpenFile::open_write(path).await.map_err(map_io_error)?
-        else {
+        let FileOpen::Opened(file) = OpenFile::open_write(path).await.map_err(map_io_error)? else {
             return Err(nfsstat3::NFS3ERR_INVAL);
         };
-        // Publish the upgrade before writes can make racing readers see stale metadata.
-        let inserted = entry.insert(&file);
-        match file.write(offset, &data).await {
-            Ok(metadata) => Ok((
-                metadata_to_fattr3(id.as_u64(), &metadata),
-                stable_how::FILE_SYNC,
-            )),
-            Err(error) => {
-                if let Some(occupied) = inserted {
-                    occupied.remove();
-                }
-                Err(map_io_error(error))
-            }
-        }
+        let written = entry
+            .insert_and_write(file, offset, data, sync)
+            .await
+            .map_err(map_io_error)?;
+        Ok((
+            metadata_to_fattr3(id.as_u64(), &written.metadata),
+            committed_stability(written.sync),
+        ))
     }
 
     async fn create(
@@ -265,28 +276,36 @@ impl NfsFileSystem for Fs {
         let dir_path = self.path(*dirid)?;
         let file_path = dir_path.join(filename.as_os_str());
 
-        self.file_cache
-            .with_invalidated_paths(&[&file_path], async {
-                let file = tokio::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&file_path)
-                    .await?;
-                if let set_size3::Some(size) = attr.size {
-                    file.set_len(size).await?;
-                }
-                Ok(())
-            })
-            .await
-            .map_err(map_io_error)?;
+        let size = match attr.size {
+            set_size3::Some(size) => Some(size),
+            set_size3::None => None,
+        };
+        let open_and_resize = move |path| open_file::create_regular_file(path, size);
+        if size == Some(0) {
+            self.file_cache
+                .with_replaced_path(file_path, open_and_resize)
+                .await
+        } else {
+            self.file_cache
+                .with_invalidated_path(file_path, open_and_resize)
+                .await
+        }
+        .map_err(map_io_error)?;
 
         // Register the file in the cache
         let file_id = self
             .cache
             .lookup_by_id(*dirid, filename.as_os_str(), true)?;
 
-        let fattr = self.setattr(&file_id, attr).await?;
+        let fattr = self
+            .setattr(
+                &file_id,
+                sattr3 {
+                    size: set_size3::None,
+                    ..attr
+                },
+            )
+            .await?;
         Ok((file_id, fattr))
     }
 
@@ -300,7 +319,7 @@ impl NfsFileSystem for Fs {
         let file_path = dir_path.join(filename.as_os_str());
 
         self.file_cache
-            .with_invalidated_paths(&[&file_path], async {
+            .with_replaced_path(file_path, |file_path| async move {
                 tokio::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -339,7 +358,9 @@ impl NfsFileSystem for Fs {
             builder
         };
         self.file_cache
-            .with_invalidated_paths(&[&new_dir_path], builder.create(&new_dir_path))
+            .with_replaced_path(new_dir_path.clone(), move |path| async move {
+                builder.create(path).await
+            })
             .await
             .map_err(map_io_error)?;
 
@@ -360,11 +381,9 @@ impl NfsFileSystem for Fs {
         let dir_path = self.path(*dirid)?;
         let file_path = dir_path.join(filename.as_os_str());
 
-        let metadata = tokio::fs::symlink_metadata(&file_path)
-            .await
-            .map_err(map_io_error)?;
         self.file_cache
-            .with_invalidated_paths(&[&file_path], async {
+            .with_replaced_path(file_path, |file_path| async move {
+                let metadata = tokio::fs::symlink_metadata(&file_path).await?;
                 if metadata.is_dir() {
                     tokio::fs::remove_dir(&file_path).await
                 } else {
@@ -401,34 +420,29 @@ impl NfsFileSystem for Fs {
             return Ok(());
         }
 
-        // Check source exists
-        let from_metadata = tokio::fs::symlink_metadata(&from_path)
-            .await
-            .map_err(map_io_error)?;
-
-        // Check if target exists
-        if let Ok(to_metadata) = tokio::fs::symlink_metadata(&to_path).await {
-            // Both must be compatible types
-            if from_metadata.is_dir() != to_metadata.is_dir() {
-                return Err(nfsstat3::NFS3ERR_EXIST);
-            }
-
-            // If target is a directory, it must be empty
-            if to_metadata.is_dir() {
-                let mut read_dir = tokio::fs::read_dir(&to_path).await.map_err(map_io_error)?;
-                if read_dir.next_entry().await.map_err(map_io_error)?.is_some() {
-                    return Err(nfsstat3::NFS3ERR_NOTEMPTY);
-                }
-            }
-        }
-
         self.file_cache
-            .with_invalidated_paths(
-                &[&from_path, &to_path],
-                tokio::fs::rename(&from_path, &to_path),
-            )
-            .await
-            .map_err(map_io_error)?;
+            .with_renamed_paths(from_path, to_path, |from, to| async move {
+                let from_metadata = tokio::fs::symlink_metadata(&from)
+                    .await
+                    .map_err(map_io_error)?;
+                if let Ok(to_metadata) = tokio::fs::symlink_metadata(&to).await {
+                    if open_file::same_inode(&from_metadata, &to_metadata) {
+                        return Ok(file_cache::RenameOutcome::NoOp);
+                    }
+                    if from_metadata.is_dir() != to_metadata.is_dir() {
+                        return Err(nfsstat3::NFS3ERR_EXIST);
+                    }
+                    if to_metadata.is_dir() {
+                        let mut read_dir = tokio::fs::read_dir(&to).await.map_err(map_io_error)?;
+                        if read_dir.next_entry().await.map_err(map_io_error)?.is_some() {
+                            return Err(nfsstat3::NFS3ERR_NOTEMPTY);
+                        }
+                    }
+                }
+                tokio::fs::rename(from, to).await.map_err(map_io_error)?;
+                Ok(file_cache::RenameOutcome::Renamed)
+            })
+            .await?;
 
         // Invalidate cache entries
         let _ = self
@@ -450,14 +464,14 @@ impl NfsFileSystem for Fs {
     ) -> Result<(Self::Handle, fattr3), nfsstat3> {
         let dir_path = self.path(*dirid)?;
         let link_path = dir_path.join(linkname.as_os_str());
-        let target_path = symlink.0.as_os_str();
+        let target_path = symlink.0.as_os_str().to_os_string();
 
         #[cfg(unix)]
-        let op = tokio::fs::symlink(target_path, &link_path);
+        let op = move |path| tokio::fs::symlink(target_path, path);
         #[cfg(windows)]
-        let op = tokio::fs::symlink_file(target_path, &link_path);
+        let op = move |path| tokio::fs::symlink_file(target_path, path);
         self.file_cache
-            .with_invalidated_paths(&[&link_path], op)
+            .with_replaced_path(link_path, op)
             .await
             .map_err(map_io_error)?;
 
@@ -480,13 +494,21 @@ impl NfsFileSystem for Fs {
         Ok((link_id, fattr))
     }
 
-    fn commit(
-        &self,
-        _id: &Self::Handle,
-        _offset: u64,
-        _count: u32,
-    ) -> impl Future<Output = Result<(), nfsstat3>> + Send {
-        // Successful writes are already durable.
-        ready(Ok(()))
+    async fn commit(&self, id: &Self::Handle, _offset: u64, _count: u32) -> Result<(), nfsstat3> {
+        let id = *id;
+        match self.file_cache.lookup_writable(id).await {
+            Lookup::Hit(occupied) if occupied.has_sync_failed() => Err(nfsstat3::NFS3ERR_IO),
+            Lookup::Hit(occupied) => occupied.sync_all().await.map_err(map_io_error),
+            Lookup::Miss(entry) => {
+                let path = self.path(id)?;
+                if entry.has_sync_failed(&path) {
+                    return Err(nfsstat3::NFS3ERR_IO);
+                }
+                match OpenFile::open_write(path).await.map_err(map_io_error)? {
+                    FileOpen::Opened(file) => entry.sync_all(file).await.map_err(map_io_error),
+                    FileOpen::NotRegularFile => Err(nfsstat3::NFS3ERR_INVAL),
+                }
+            }
+        }
     }
 }

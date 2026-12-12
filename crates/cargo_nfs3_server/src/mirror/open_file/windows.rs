@@ -1,18 +1,38 @@
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use super::{OpenedWriteFile, open_write_with_options};
+
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+pub(super) const fn same_inode(_a: &Metadata, _b: &Metadata) -> bool {
+    false
+}
+
+pub(super) fn open_read_file(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
+pub(super) fn open_for_create(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    Ok(file)
+}
 
 pub(super) fn open_regular_write_file(
     path: &Path,
     link_meta: &Metadata,
 ) -> io::Result<Option<OpenedWriteFile>> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
     if link_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Ok(None);
     }

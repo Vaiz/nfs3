@@ -25,6 +25,23 @@ metadata used to validate reuse. On Unix, validation compares device, inode,
 permissions, ownership, and status-change time. Windows uses a best-effort
 metadata comparison that does not detect ACL-only changes.
 
+`READ` follows symlinks to regular files but rejects special files, including
+FIFOs. Unchecked `CREATE` does not open existing special files or symlinks.
+
+`UNSTABLE` writes through cached write handles defer syncing to disk until
+`COMMIT`. `DATA_SYNC`, `FILE_SYNC`, and uncached writes sync immediately.
+`COMMIT` flushes the whole file. After a sync failure, later writes to that
+path sync immediately (`FILE_SYNC`), and later `COMMIT`s return `NFS3ERR_IO`
+until the server removes, overwrites (via `RENAME`), exclusively creates, or
+truncates the path via `CREATE` with size 0, or the server restarts. Renaming a
+source path moves its failure records to the destination. On Unix, renaming
+between hard links to the same inode is a no-op and leaves both paths' records
+unchanged.
+
+After a write handle is evicted, writeback errors from it may go unreported.
+Without a cached write handle, `COMMIT` can fail with `NFS3ERR_ACCES` on a file
+changed to mode `0444`, or `NFS3ERR_NOENT` if the path was renamed away.
+
 On Unix, a cached write handle can cause local execution of the file to fail
 with `ETXTBSY`. On Linux, it also delays `IN_CLOSE_WRITE` notifications. On Windows,
 opens without write sharing can fail while a write handle is open, and either

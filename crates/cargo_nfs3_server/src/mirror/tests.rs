@@ -13,10 +13,465 @@ async fn create_test_fs_with_files(files: &[&str]) -> (tempfile::TempDir, Fs, Fi
             .await
             .expect("failed to write test file");
     }
-
     let fs = Fs::new(&root_path);
     let root_handle = fs.root_dir();
     (temp_dir, fs, root_handle)
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_operations_leave_the_mirror_available() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let result = runtime.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (dir, fs, root) = create_test_fs_with_files(&["file"]).await;
+            let fifo_path = dir.path().join("fifo");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo_path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            std::os::unix::fs::symlink("fifo", dir.path().join("link")).unwrap();
+
+            let fifo = b"fifo".as_slice().into();
+            let fifo_id = fs.lookup(&root, &fifo).await.unwrap();
+            let link_id = fs.lookup(&root, &b"link".as_slice().into()).await.unwrap();
+            for id in [fifo_id, link_id] {
+                assert_eq!(fs.read(&id, 0, 1).await, Err(nfsstat3::NFS3ERR_INVAL));
+            }
+            for size in [set_size3::None, set_size3::Some(0)] {
+                let attr = sattr3 {
+                    size,
+                    ..sattr3::default()
+                };
+                assert_eq!(
+                    fs.create(&root, &fifo, attr).await.unwrap_err(),
+                    nfsstat3::NFS3ERR_EXIST
+                );
+            }
+            fs.remove(&root, &fifo).await.unwrap();
+            let file_id = fs.lookup(&root, &b"file".as_slice().into()).await.unwrap();
+            assert_eq!(
+                fs.read(&file_id, 0, 32).await.unwrap(),
+                (Bytes::from_static(b"content"), true)
+            );
+        })
+        .await
+    });
+    // A regressed blocking open must not make runtime teardown wait indefinitely.
+    runtime.shutdown_background();
+    result.expect("FIFO operations timed out");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_through_symlink_to_directory_returns_isdir() {
+    let (dir, fs, root) = create_test_fs_with_files(&[]).await;
+    std::os::unix::fs::symlink(".", dir.path().join("link")).unwrap();
+    let id = fs.lookup(&root, &b"link".as_slice().into()).await.unwrap();
+    assert_eq!(fs.read(&id, 0, 1).await, Err(nfsstat3::NFS3ERR_ISDIR));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unchecked_create_does_not_truncate_a_symlink_target() {
+    let (dir, fs, root) = create_test_fs_with_files(&["file"]).await;
+    std::os::unix::fs::symlink("file", dir.path().join("link")).unwrap();
+    let attr = sattr3 {
+        size: set_size3::Some(0),
+        ..sattr3::default()
+    };
+    assert_eq!(
+        fs.create(&root, &b"link".as_slice().into(), attr)
+            .await
+            .unwrap_err(),
+        nfsstat3::NFS3ERR_EXIST
+    );
+    assert_eq!(std::fs::read(dir.path().join("file")).unwrap(), b"content");
+}
+
+#[test]
+fn racing_cold_writes_keep_the_first_descriptor() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        // Serialize blocking work so both cold opens precede the first write.
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (_dir, fs, root) = create_test_fs_with_files(&["file"]).await;
+            let id = fs.lookup(&root, &b"file".as_slice().into()).await.unwrap();
+            let (release, wait) = std::sync::mpsc::channel();
+            let block = tokio::task::spawn_blocking(move || wait.recv().unwrap());
+            let mut first =
+                std::pin::pin!(
+                    fs.write(&id, 0, Bytes::from_static(b"left"), stable_how::UNSTABLE,)
+                );
+            let mut second = std::pin::pin!(fs.write(
+                &id,
+                4,
+                Bytes::from_static(b"right"),
+                stable_how::UNSTABLE,
+            ));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            assert!(second.as_mut().poll(&mut cx).is_pending());
+            release.send(()).unwrap();
+            block.await.unwrap();
+            let (_, committed) = first.await.unwrap();
+            assert_eq!(committed, stable_how::UNSTABLE);
+            let Lookup::Hit(winner) = fs.file_cache.lookup_writable(id).await else {
+                panic!("first writer should be cached");
+            };
+            let (_, committed) = second.await.unwrap();
+            assert_eq!(committed, stable_how::FILE_SYNC);
+            let Lookup::Hit(cached) = fs.file_cache.lookup_writable(id).await else {
+                panic!("first writer should still be cached");
+            };
+            assert!(cached.file().ptr_eq(winner.file()));
+            fs.commit(&id, 0, 0).await.unwrap();
+        });
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stale_write_reopens_and_commit_ignores_external_path_changes_on_hit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, fs, root) = create_test_fs_with_files(&["file"]).await;
+    let path = dir.path().join("file");
+    let id = fs.lookup(&root, &b"file".as_slice().into()).await.unwrap();
+    let data = Bytes::from_static(b"updated");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    fs.write(&id, 0, data.clone(), stable_how::UNSTABLE)
+        .await
+        .unwrap();
+    let Lookup::Hit(original) = fs.file_cache.lookup_writable(id).await else {
+        panic!("expected the first descriptor to be cached");
+    };
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (_, committed) = fs.write(&id, 0, data, stable_how::UNSTABLE).await.unwrap();
+    assert_eq!(committed, stable_how::UNSTABLE);
+    let Lookup::Hit(reopened) = fs.file_cache.lookup_writable(id).await else {
+        panic!("expected the reopened descriptor to be cached");
+    };
+    assert!(!original.file().ptr_eq(reopened.file()));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    fs.commit(&id, 0, 0).await.unwrap();
+    std::fs::rename(path, dir.path().join("renamed")).unwrap();
+    fs.commit(&id, 0, 0).await.unwrap();
+    assert_eq!(fs.read(&id, 0, 1).await, Err(nfsstat3::NFS3ERR_NOENT));
+    assert_eq!(fs.commit(&id, 0, 0).await, Err(nfsstat3::NFS3ERR_NOENT));
+}
+
+#[tokio::test]
+async fn commit_on_cache_miss_requires_a_regular_existing_file() {
+    let (dir, fs, root) = create_test_fs_with_files(&["file"]).await;
+    let id = fs.lookup(&root, &b"file".as_slice().into()).await.unwrap();
+    fs.commit(&id, 1, 2).await.unwrap();
+    assert_eq!(fs.commit(&root, 0, 0).await, Err(nfsstat3::NFS3ERR_INVAL));
+    tokio::fs::remove_file(dir.path().join("file"))
+        .await
+        .unwrap();
+    assert_eq!(fs.commit(&id, 0, 0).await, Err(nfsstat3::NFS3ERR_NOENT));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn commit_on_cache_miss_does_not_follow_symlinks() {
+    let (dir, fs, root) = create_test_fs_with_files(&["file"]).await;
+    std::os::unix::fs::symlink("file", dir.path().join("link")).unwrap();
+    let id = fs.lookup(&root, &b"link".as_slice().into()).await.unwrap();
+    assert_eq!(fs.commit(&id, 0, 0).await, Err(nfsstat3::NFS3ERR_INVAL));
+}
+
+#[tokio::test]
+async fn sync_failure_survives_eviction_and_reopen_until_path_mutation() {
+    let (_dir, fs, root) = create_test_fs_with_files(&["file"]).await;
+    let name = b"file".as_slice().into();
+    let id = fs.lookup(&root, &name).await.unwrap();
+    let data = Bytes::from_static(b"updated");
+    fs.write(&id, 0, data.clone(), stable_how::UNSTABLE)
+        .await
+        .unwrap();
+    let Lookup::Hit(cached) = fs.file_cache.lookup_writable(id).await else {
+        panic!("expected a cached descriptor");
+    };
+    cached.file().fail_next_sync();
+    drop(cached);
+    assert_eq!(fs.commit(&id, 0, 0).await, Err(nfsstat3::NFS3ERR_NOSPC));
+    assert!(matches!(
+        fs.file_cache.lookup_writable(id).await,
+        Lookup::Miss(_)
+    ));
+    assert_eq!(fs.commit(&id, 0, 0).await, Err(nfsstat3::NFS3ERR_IO));
+    for _ in 0..2 {
+        let (_, committed) = fs
+            .write(&id, 0, data.clone(), stable_how::UNSTABLE)
+            .await
+            .unwrap();
+        assert_eq!(committed, stable_how::FILE_SYNC);
+    }
+    assert_eq!(fs.commit(&id, 0, 0).await, Err(nfsstat3::NFS3ERR_IO));
+
+    fs.remove(&root, &name).await.unwrap();
+    assert_eq!(fs.commit(&id, 0, 0).await, Err(nfsstat3::NFS3ERR_NOENT));
+    let (recreated, _) = fs.create(&root, &name, sattr3::default()).await.unwrap();
+    assert_eq!(recreated, id);
+    let (_, committed) = fs.write(&id, 0, data, stable_how::UNSTABLE).await.unwrap();
+    assert_eq!(committed, stable_how::UNSTABLE);
+    fs.commit(&id, 0, 0).await.unwrap();
+}
+
+#[tokio::test]
+async fn rename_waits_for_sync_failure_even_if_the_request_is_cancelled() {
+    for (cancel, repeated) in [(false, false), (true, false), (false, true)] {
+        let (_dir, fs, root) = create_test_fs_with_files(&["a"]).await;
+        let a = b"a".as_slice().into();
+        let b = b"b".as_slice().into();
+        let id = if repeated {
+            fail_file_sync(&fs, &root, &a).await
+        } else {
+            fs.lookup(&root, &a).await.unwrap()
+        };
+        let data = Bytes::from_static(b"updated");
+        fs.write(&id, 0, data.clone(), stable_how::UNSTABLE)
+            .await
+            .unwrap();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let Lookup::Hit(cached) = fs.file_cache.lookup_writable(id).await else {
+            panic!("expected a cached descriptor");
+        };
+        cached.file().pause_next_sync(entered, wait);
+        cached.file().fail_next_sync();
+        drop(cached);
+
+        let mut sync = Box::pin(async {
+            if repeated {
+                fs.write(&id, 0, data, stable_how::FILE_SYNC)
+                    .await
+                    .map(|_| ())
+            } else {
+                fs.commit(&id, 0, 0).await
+            }
+        });
+        assert_pending(sync.as_mut());
+        started.await.unwrap();
+        let mut rename = std::pin::pin!(fs.rename(&root, &a, &root, &b));
+        assert_pending(rename.as_mut());
+        if cancel {
+            drop(sync);
+            release.send(()).unwrap();
+        } else {
+            release.send(()).unwrap();
+            assert_eq!(sync.await, Err(nfsstat3::NFS3ERR_NOSPC));
+        }
+        rename.await.unwrap();
+
+        let b_id = fs.lookup(&root, &b).await.unwrap();
+        assert_eq!(fs.commit(&b_id, 0, 0).await, Err(nfsstat3::NFS3ERR_IO));
+        let new_a = fs
+            .create_exclusive(&root, &a, createverf3::default())
+            .await
+            .unwrap();
+        assert_eq!(new_a, id);
+        fs.commit(&new_a, 0, 0).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn chained_renames_move_failures_in_order_even_if_the_first_is_cancelled() {
+    for cancel in [false, true] {
+        let (dir, fs, root) = create_test_fs_with_files(&["a"]).await;
+        let a = b"a".as_slice().into();
+        let b = b"b".as_slice().into();
+        let c = b"c".as_slice().into();
+        fail_file_sync(&fs, &root, &a).await;
+
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut first = Box::pin(fs.file_cache.with_renamed_paths(
+            dir.path().join("a"),
+            dir.path().join("b"),
+            |from, to| async move {
+                tokio::fs::rename(from, to).await?;
+                entered.send(()).unwrap();
+                wait.await.unwrap();
+                Ok::<_, std::io::Error>(file_cache::RenameOutcome::Renamed)
+            },
+        ));
+        assert_pending(first.as_mut());
+        started.await.unwrap();
+        let mut second = std::pin::pin!(fs.rename(&root, &b, &root, &c));
+        assert_pending(second.as_mut());
+        if cancel {
+            drop(first);
+            release.send(()).unwrap();
+            second.await.unwrap();
+        } else {
+            release.send(()).unwrap();
+            second.await.unwrap();
+            first.await.unwrap();
+        }
+        let id = fs.lookup(&root, &c).await.unwrap();
+        assert_eq!(fs.commit(&id, 0, 0).await, Err(nfsstat3::NFS3ERR_IO));
+    }
+}
+
+fn assert_pending<T>(future: std::pin::Pin<&mut impl Future<Output = T>>) {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(future.poll(&mut cx).is_pending());
+}
+
+#[tokio::test]
+async fn rename_round_trip_preserves_sync_failure() {
+    let (_dir, fs, root) = create_test_fs_with_files(&["a"]).await;
+    let a = b"a".as_slice().into();
+    let b = b"b".as_slice().into();
+    let id = fail_file_sync(&fs, &root, &a).await;
+
+    fs.rename(&root, &a, &root, &b).await.unwrap();
+    fs.rename(&root, &b, &root, &a).await.unwrap();
+    assert_eq!(fs.commit(&id, 0, 0).await, Err(nfsstat3::NFS3ERR_IO));
+    let (_, committed) = fs
+        .write(&id, 0, Bytes::from_static(b"updated"), stable_how::UNSTABLE)
+        .await
+        .unwrap();
+    assert_eq!(committed, stable_how::FILE_SYNC);
+}
+
+#[tokio::test]
+async fn rename_then_recreate_clears_old_path_and_keeps_failure_on_renamed_file() {
+    let (_dir, fs, root) = create_test_fs_with_files(&["a"]).await;
+    let a = b"a".as_slice().into();
+    let b = b"b".as_slice().into();
+    let old_a = fail_file_sync(&fs, &root, &a).await;
+    let data = Bytes::from_static(b"updated");
+
+    fs.rename(&root, &a, &root, &b).await.unwrap();
+    let b_id = fs.lookup(&root, &b).await.unwrap();
+    assert_eq!(fs.commit(&b_id, 0, 0).await, Err(nfsstat3::NFS3ERR_IO));
+    let (_, committed) = fs
+        .write(&b_id, 0, data.clone(), stable_how::UNSTABLE)
+        .await
+        .unwrap();
+    assert_eq!(committed, stable_how::FILE_SYNC);
+
+    let new_a = fs
+        .create_exclusive(&root, &a, createverf3::default())
+        .await
+        .unwrap();
+    assert_eq!(old_a, new_a);
+    fs.commit(&new_a, 0, 0).await.unwrap();
+    let (_, committed) = fs
+        .write(&new_a, 0, data, stable_how::UNSTABLE)
+        .await
+        .unwrap();
+    assert_eq!(committed, stable_how::UNSTABLE);
+    fs.commit(&new_a, 0, 0).await.unwrap();
+    assert_eq!(fs.commit(&b_id, 0, 0).await, Err(nfsstat3::NFS3ERR_IO));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn same_inode_rename_is_noop_and_preserves_sync_failures() {
+    for failed_name in [b"b", b"a"] {
+        let (dir, fs, root) = create_test_fs_with_files(&["a"]).await;
+        let a_path = dir.path().join("a");
+        let b_path = dir.path().join("b");
+        std::fs::hard_link(&a_path, &b_path).unwrap();
+        let id = fail_file_sync(&fs, &root, &failed_name.as_slice().into()).await;
+
+        fs.rename(
+            &root,
+            &b"a".as_slice().into(),
+            &root,
+            &b"b".as_slice().into(),
+        )
+        .await
+        .unwrap();
+        assert!(a_path.is_file() && b_path.is_file());
+        assert_eq!(fs.commit(&id, 0, 0).await, Err(nfsstat3::NFS3ERR_IO));
+        let (_, committed) = fs
+            .write(&id, 0, Bytes::from_static(b"updated"), stable_how::UNSTABLE)
+            .await
+            .unwrap();
+        assert_eq!(committed, stable_how::FILE_SYNC);
+    }
+}
+
+#[tokio::test]
+async fn rename_overwrite_clears_destination_sync_failure() {
+    let (_dir, fs, root) = create_test_fs_with_files(&["b", "clean"]).await;
+    let b = b"b".as_slice().into();
+    let clean = b"clean".as_slice().into();
+    let id = fail_file_sync(&fs, &root, &b).await;
+
+    fs.rename(&root, &clean, &root, &b).await.unwrap();
+    let (_, committed) = fs
+        .write(&id, 0, Bytes::from_static(b"updated"), stable_how::UNSTABLE)
+        .await
+        .unwrap();
+    assert_eq!(committed, stable_how::UNSTABLE);
+    fs.commit(&id, 0, 0).await.unwrap();
+}
+
+async fn fail_file_sync(fs: &Fs, root: &FileHandleU64, name: &filename3<'_>) -> FileHandleU64 {
+    let id = fs.lookup(root, name).await.unwrap();
+    fs.write(&id, 0, Bytes::from_static(b"updated"), stable_how::UNSTABLE)
+        .await
+        .unwrap();
+    let Lookup::Hit(cached) = fs.file_cache.lookup_writable(id).await else {
+        panic!("expected a cached descriptor");
+    };
+    cached.file().fail_next_sync();
+    drop(cached);
+    assert_eq!(fs.commit(&id, 0, 0).await, Err(nfsstat3::NFS3ERR_NOSPC));
+    id
+}
+
+#[tokio::test]
+async fn unchecked_create_clears_sync_failure_only_when_truncating_to_zero() {
+    let (_dir, fs, root) = create_test_fs_with_files(&["file"]).await;
+    let name = b"file".as_slice().into();
+    let id = fail_file_sync(&fs, &root, &name).await;
+    let data = Bytes::from_static(b"updated");
+
+    for size in [set_size3::None, set_size3::Some(2)] {
+        fs.create(
+            &root,
+            &name,
+            sattr3 {
+                size,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs.commit(&id, 0, 0).await, Err(nfsstat3::NFS3ERR_IO));
+    }
+
+    let (_, attr) = fs
+        .create(
+            &root,
+            &name,
+            sattr3 {
+                size: set_size3::Some(0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(attr.size, 0);
+    let (_, committed) = fs.write(&id, 0, data, stable_how::UNSTABLE).await.unwrap();
+    assert_eq!(committed, stable_how::UNSTABLE);
+    fs.commit(&id, 0, 0).await.unwrap();
 }
 
 #[tokio::test]
@@ -107,11 +562,14 @@ async fn read_observes_local_unlink_and_evicts_cached_handle() {
     let (temp_dir, fs, root) = create_test_fs_with_files(&["file"]).await;
     let handle = fs.lookup(&root, &b"file".as_slice().into()).await.unwrap();
     assert_eq!(fs.read(&handle, 0, 64).await.unwrap().0, b"content"[..]);
-    assert!(matches!(fs.file_cache.lookup(handle), Lookup::Hit(_)));
+    assert!(matches!(fs.file_cache.lookup(handle).await, Lookup::Hit(_)));
 
     fs::remove_file(temp_dir.path().join("file")).await.unwrap();
     assert_eq!(fs.read(&handle, 0, 64).await, Err(nfsstat3::NFS3ERR_NOENT));
-    assert!(matches!(fs.file_cache.lookup(handle), Lookup::Miss(_)));
+    assert!(matches!(
+        fs.file_cache.lookup(handle).await,
+        Lookup::Miss(_)
+    ));
 }
 
 #[cfg(unix)]
@@ -123,7 +581,7 @@ async fn read_observes_local_permission_revocation() {
     let path = temp_dir.path().join("file");
     let handle = fs.lookup(&root, &b"file".as_slice().into()).await.unwrap();
     assert_eq!(fs.read(&handle, 0, 64).await.unwrap().0, b"content"[..]);
-    let Lookup::Hit(original) = fs.file_cache.lookup(handle) else {
+    let Lookup::Hit(original) = fs.file_cache.lookup(handle).await else {
         panic!("expected a cached descriptor");
     };
 
@@ -136,10 +594,13 @@ async fn read_observes_local_permission_revocation() {
     if let Err(error) = fresh {
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(result, Err(nfsstat3::NFS3ERR_ACCES));
-        assert!(matches!(fs.file_cache.lookup(handle), Lookup::Miss(_)));
+        assert!(matches!(
+            fs.file_cache.lookup(handle).await,
+            Lookup::Miss(_)
+        ));
     } else {
         assert_eq!(result.unwrap().0, b"content"[..]);
-        let Lookup::Hit(reopened) = fs.file_cache.lookup(handle) else {
+        let Lookup::Hit(reopened) = fs.file_cache.lookup(handle).await else {
             panic!("expected a reopened descriptor");
         };
         assert!(!original.file().ptr_eq(reopened.file()));
@@ -239,7 +700,7 @@ async fn cached_read_sees_writes_and_truncation() {
     let name = b"file".as_slice().into();
     let handle = fs.lookup(&root, &name).await.unwrap();
     assert_eq!(fs.read(&handle, 0, 64).await.unwrap().0, b"content"[..]);
-    let Lookup::Hit(read_only) = fs.file_cache.lookup(handle) else {
+    let Lookup::Hit(read_only) = fs.file_cache.lookup(handle).await else {
         panic!("expected a read-only descriptor");
     };
     assert!(!read_only.file().is_writable());
@@ -248,7 +709,7 @@ async fn cached_read_sees_writes_and_truncation() {
     fs.write(&handle, 0, data.clone(), stable_how::FILE_SYNC)
         .await
         .unwrap();
-    let Lookup::Hit(upgraded) = fs.file_cache.lookup_writable(handle) else {
+    let Lookup::Hit(upgraded) = fs.file_cache.lookup_writable(handle).await else {
         panic!("expected an upgraded writable descriptor");
     };
     assert!(!read_only.file().ptr_eq(upgraded.file()));
@@ -256,7 +717,7 @@ async fn cached_read_sees_writes_and_truncation() {
     fs.write(&handle, 7, Bytes::from_static(b"?"), stable_how::FILE_SYNC)
         .await
         .unwrap();
-    let Lookup::Hit(current) = fs.file_cache.lookup(handle) else {
+    let Lookup::Hit(current) = fs.file_cache.lookup(handle).await else {
         panic!("expected the upgraded descriptor to remain cached");
     };
     assert!(current.file().ptr_eq(upgraded.file()));
@@ -276,7 +737,7 @@ async fn cached_read_sees_writes_and_truncation() {
 }
 
 #[tokio::test]
-async fn write_reports_file_sync_for_every_requested_stability() {
+async fn write_reports_the_stability_actually_used() {
     let (temp_dir, fs, root) = create_test_fs_with_files(&["file.txt"]).await;
     let file = fs
         .lookup(&root, &b"file.txt".as_slice().into())
@@ -284,17 +745,17 @@ async fn write_reports_file_sync_for_every_requested_stability() {
         .expect("look up test file");
 
     let mut cached = None;
-    for (stable, data) in [
-        (stable_how::UNSTABLE, b"first!!"),
-        (stable_how::DATA_SYNC, b"second!"),
-        (stable_how::FILE_SYNC, b"third!!"),
+    for (stable, expected, data) in [
+        (stable_how::UNSTABLE, stable_how::UNSTABLE, b"first!!"),
+        (stable_how::DATA_SYNC, stable_how::FILE_SYNC, b"second!"),
+        (stable_how::FILE_SYNC, stable_how::FILE_SYNC, b"third!!"),
     ] {
         let (_, committed) = fs
             .write(&file, 1, Bytes::from_static(data), stable)
             .await
             .expect("write test file");
-        assert_eq!(committed, stable_how::FILE_SYNC, "requested {stable:?}");
-        let Lookup::Hit(written) = fs.file_cache.lookup_writable(file) else {
+        assert_eq!(committed, expected, "requested {stable:?}");
+        let Lookup::Hit(written) = fs.file_cache.lookup_writable(file).await else {
             panic!("expected a cached writable descriptor");
         };
         let original: &OpenFile = cached.get_or_insert_with(|| written.file().clone());
@@ -302,7 +763,7 @@ async fn write_reports_file_sync_for_every_requested_stability() {
         let (read, eof) = fs.read(&file, 1, 64).await.unwrap();
         assert_eq!(read.as_ref(), data);
         assert!(eof);
-        let Lookup::Hit(after_read) = fs.file_cache.lookup(file) else {
+        let Lookup::Hit(after_read) = fs.file_cache.lookup(file).await else {
             panic!("expected the writable descriptor to remain cached after a read");
         };
         assert!(after_read.file().ptr_eq(original));
@@ -327,7 +788,7 @@ async fn denied_write_upgrade_preserves_read_only_entry() {
     }
     let handle = fs.lookup(&root, &b"file".as_slice().into()).await.unwrap();
     fs.read(&handle, 0, 64).await.unwrap();
-    let Lookup::Hit(original) = fs.file_cache.lookup(handle) else {
+    let Lookup::Hit(original) = fs.file_cache.lookup(handle).await else {
         panic!("expected a cached read-only descriptor");
     };
     let result = fs
@@ -339,7 +800,7 @@ async fn denied_write_upgrade_preserves_read_only_entry() {
         )
         .await;
     assert_eq!(result.unwrap_err(), nfsstat3::NFS3ERR_ACCES);
-    let Lookup::Hit(current) = fs.file_cache.lookup(handle) else {
+    let Lookup::Hit(current) = fs.file_cache.lookup(handle).await else {
         panic!("expected the read-only descriptor to remain cached");
     };
     assert!(original.file().ptr_eq(current.file()));
@@ -357,23 +818,30 @@ async fn write_evicts_descriptor_after_local_permission_revocation() {
     fs.write(&handle, 0, data.clone(), stable_how::FILE_SYNC)
         .await
         .unwrap();
-    let Lookup::Hit(original) = fs.file_cache.lookup_writable(handle) else {
+    let Lookup::Hit(original) = fs.file_cache.lookup_writable(handle).await else {
         panic!("expected a cached writable descriptor");
     };
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
     assert!(matches!(
-        original.file().write_if_same(0, &data).await.unwrap(),
-        WriteOutcome::Stale
+        original
+            .file()
+            .write_if_same(0, &data, WriteSync::Durable)
+            .await
+            .unwrap(),
+        open_file::WriteOutcome::Stale
     ));
     let fresh = std::fs::OpenOptions::new().write(true).open(&path);
     let result = fs.write(&handle, 0, data, stable_how::FILE_SYNC).await;
     if let Err(error) = fresh {
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
         assert_eq!(result.unwrap_err(), nfsstat3::NFS3ERR_ACCES);
-        assert!(matches!(fs.file_cache.lookup(handle), Lookup::Miss(_)));
+        assert!(matches!(
+            fs.file_cache.lookup(handle).await,
+            Lookup::Miss(_)
+        ));
     } else {
         result.unwrap();
-        let Lookup::Hit(reopened) = fs.file_cache.lookup_writable(handle) else {
+        let Lookup::Hit(reopened) = fs.file_cache.lookup_writable(handle).await else {
             panic!("expected a reopened writable descriptor");
         };
         assert!(!original.file().ptr_eq(reopened.file()));
@@ -402,7 +870,10 @@ async fn write_only_file_is_written_without_caching() {
         .await
         .unwrap();
     assert_eq!(committed, stable_how::FILE_SYNC);
-    assert!(matches!(fs.file_cache.lookup(handle), Lookup::Miss(_)));
+    assert!(matches!(
+        fs.file_cache.lookup(handle).await,
+        Lookup::Miss(_)
+    ));
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(std::fs::read(path).unwrap(), b"replace");
 }

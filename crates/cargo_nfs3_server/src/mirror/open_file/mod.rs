@@ -19,6 +19,45 @@ use windows as platform;
 
 use self::platform::FileIdentity;
 
+/// Reports whether the platform can identify both entries as the same inode.
+pub(super) fn same_inode(a: &Metadata, b: &Metadata) -> bool {
+    platform::same_inode(a, b)
+}
+
+/// Creates or resizes a regular file without following a final symlink.
+pub(super) async fn create_regular_file(path: PathBuf, size: Option<u64>) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => check_create_target(&metadata)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let file = platform::open_for_create(&path)?;
+        check_create_target(&file.metadata()?)?;
+        if let Some(size) = size {
+            file.set_len(size)?;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+fn check_create_target(metadata: &Metadata) -> io::Result<()> {
+    if is_regular_not_directory(metadata)? {
+        Ok(())
+    } else {
+        Err(ErrorKind::AlreadyExists.into())
+    }
+}
+
+fn is_regular_not_directory(metadata: &Metadata) -> io::Result<bool> {
+    if metadata.is_dir() {
+        Err(ErrorKind::IsADirectory.into())
+    } else {
+        Ok(metadata.is_file())
+    }
+}
+
 /// Bytes returned by one read and whether it reached the end of the file.
 #[derive(Debug)]
 pub(super) struct ReadChunk {
@@ -34,9 +73,10 @@ pub(super) enum ReadOutcome {
     Stale,
 }
 
-/// Result of opening a path for writing without accepting non-regular files.
+/// Result of opening a path without accepting non-regular files.
+/// Read opens report directories as `IsADirectory` instead.
 #[derive(Debug)]
-pub(super) enum WriteOpen {
+pub(super) enum FileOpen {
     Opened(OpenFile),
     NotRegularFile,
 }
@@ -47,6 +87,13 @@ pub(super) enum WriteOutcome {
     Written(Metadata),
     /// The descriptor cannot be reused; no bytes were written.
     Stale,
+}
+
+/// Whether a write must reach stable storage before it returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WriteSync {
+    Deferred,
+    Durable,
 }
 
 #[derive(Debug)]
@@ -67,10 +114,26 @@ struct WriteSnapshot {
     seq: u64,
 }
 
+#[derive(Clone, Copy)]
+enum SyncTarget {
+    Write(u64),
+    AfterEpoch(u64),
+}
+
 #[derive(Debug, Default)]
 struct SyncState {
     synced_seq: u64,
+    completed_epoch: u64,
     in_progress: bool,
+}
+
+impl SyncState {
+    const fn covers(&self, target: SyncTarget) -> bool {
+        match target {
+            SyncTarget::Write(seq) => self.synced_seq >= seq,
+            SyncTarget::AfterEpoch(epoch) => self.completed_epoch > epoch,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -81,9 +144,21 @@ struct OpenFileInner {
     cacheable: bool,
     identity: RwLock<FileIdentity>,
     write_seq: AtomicU64,
+    started_epoch: AtomicU64,
     sync_state: Mutex<SyncState>,
     sync_done: Condvar,
     sync_failed: AtomicBool,
+    #[cfg(test)]
+    fail_next_sync: AtomicBool,
+    #[cfg(test)]
+    sync_pause: Mutex<Option<SyncPause>>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct SyncPause {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
 }
 
 /// Shared read-only or read-write descriptor, or an uncached write-only
@@ -96,46 +171,55 @@ struct OpenFileInner {
 pub(super) struct OpenFile(Arc<OpenFileInner>);
 
 impl OpenFile {
-    /// Opens a path for reading, following symlinks but rejecting directories.
+    /// Opens a regular file for reading, following symlinks and reporting directories as errors.
     /// Only regular files whose validation metadata matches before and after open are cacheable.
-    pub(super) async fn open_read(path: PathBuf) -> io::Result<Self> {
+    pub(super) async fn open_read(path: PathBuf) -> io::Result<FileOpen> {
         tokio::task::spawn_blocking(move || Self::open_read_blocking(path)).await?
     }
 
-    fn open_read_blocking(path: PathBuf) -> io::Result<Self> {
+    fn open_read_blocking(path: PathBuf) -> io::Result<FileOpen> {
         let link_meta = std::fs::symlink_metadata(&path)?;
-        if link_meta.is_dir() {
-            return Err(ErrorKind::IsADirectory.into());
+        let regular = if link_meta.is_symlink() {
+            is_regular_not_directory(&std::fs::metadata(&path)?)?
+        } else {
+            is_regular_not_directory(&link_meta)?
+        };
+        if !regular {
+            return Ok(FileOpen::NotRegularFile);
         }
-        let file = File::open(&path)?;
+        let file = platform::open_read_file(&path)?;
         let file_meta = file.metadata()?;
-        if file_meta.is_dir() {
-            return Err(ErrorKind::IsADirectory.into());
+        if !is_regular_not_directory(&file_meta)? {
+            return Ok(FileOpen::NotRegularFile);
         }
         let identity = FileIdentity::from_metadata(&file_meta);
-        let cacheable = link_meta.file_type().is_file()
-            && file_meta.is_file()
-            && FileIdentity::from_metadata(&link_meta) == identity;
-        Ok(Self::new(file, path, Access::ReadOnly, cacheable, identity))
+        let cacheable = link_meta.is_file() && FileIdentity::from_metadata(&link_meta) == identity;
+        Ok(FileOpen::Opened(Self::new(
+            file,
+            path,
+            Access::ReadOnly,
+            cacheable,
+            identity,
+        )))
     }
 
     /// Opens a regular file for reading and writing, or for writing only if
     /// read access is denied. Write-only descriptors are not cacheable.
-    pub(super) async fn open_write(path: PathBuf) -> io::Result<WriteOpen> {
+    pub(super) async fn open_write(path: PathBuf) -> io::Result<FileOpen> {
         tokio::task::spawn_blocking(move || Self::open_write_blocking(path)).await?
     }
 
-    fn open_write_blocking(path: PathBuf) -> io::Result<WriteOpen> {
+    fn open_write_blocking(path: PathBuf) -> io::Result<FileOpen> {
         let link_meta = std::fs::symlink_metadata(&path)?;
         if !link_meta.file_type().is_file() {
-            return Ok(WriteOpen::NotRegularFile);
+            return Ok(FileOpen::NotRegularFile);
         }
         let Some(opened) = platform::open_regular_write_file(&path, &link_meta)? else {
-            return Ok(WriteOpen::NotRegularFile);
+            return Ok(FileOpen::NotRegularFile);
         };
         let file_identity = FileIdentity::from_metadata(&opened.metadata);
         let cacheable = FileIdentity::from_metadata(&link_meta) == file_identity;
-        Ok(WriteOpen::Opened(Self::new(
+        Ok(FileOpen::Opened(Self::new(
             opened.file,
             path,
             opened.access,
@@ -159,9 +243,14 @@ impl OpenFile {
             cacheable,
             identity: RwLock::new(identity),
             write_seq: AtomicU64::new(0),
+            started_epoch: AtomicU64::new(0),
             sync_state: Mutex::new(SyncState::default()),
             sync_done: Condvar::new(),
             sync_failed: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_next_sync: AtomicBool::new(false),
+            #[cfg(test)]
+            sync_pause: Mutex::new(None),
         }))
     }
 
@@ -228,47 +317,56 @@ impl OpenFile {
         })
     }
 
-    /// Writes at `offset`, refreshes the recorded metadata, and syncs to disk.
-    pub(super) async fn write(&self, offset: u64, data: &Bytes) -> io::Result<Metadata> {
+    /// Writes at `offset`, refreshes the recorded metadata, and syncs if requested.
+    pub(super) async fn write(
+        &self,
+        offset: u64,
+        data: &Bytes,
+        sync: WriteSync,
+    ) -> io::Result<Metadata> {
         let file = self.clone();
         let data = data.clone();
         tokio::task::spawn_blocking(move || {
             let snapshot = {
                 let mut identity = file.0.identity.write().expect("lock is poisoned");
-                if file.0.sync_failed.load(Ordering::Acquire) {
+                if file.has_sync_failed() {
                     return Err(io::Error::other("cached file previously failed to sync"));
                 }
                 file.write_and_refresh(offset, &data, &mut identity)?
             };
-            file.sync(snapshot.seq)?;
+            if sync == WriteSync::Durable {
+                file.sync(SyncTarget::Write(snapshot.seq))?;
+            }
             Ok(snapshot.metadata)
         })
         .await?
     }
 
-    /// Writes and syncs only if both path and descriptor match the recorded metadata.
+    /// Writes only if both path and descriptor match the recorded metadata,
+    /// and syncs if requested.
     /// On Windows, metadata validation does not detect ACL-only changes.
     pub(super) async fn write_if_same(
         &self,
         offset: u64,
         data: &Bytes,
+        sync: WriteSync,
     ) -> io::Result<WriteOutcome> {
         let file = self.clone();
         let data = data.clone();
         tokio::task::spawn_blocking(move || {
-            if file.0.sync_failed.load(Ordering::Acquire) {
+            if file.has_sync_failed() {
                 return Ok(WriteOutcome::Stale);
             }
             let snapshot = {
                 let mut identity = file.0.identity.write().expect("lock is poisoned");
-                if file.metadata_if_same(&identity)?.is_none()
-                    || file.0.sync_failed.load(Ordering::Acquire)
-                {
+                if file.metadata_if_same(&identity)?.is_none() || file.has_sync_failed() {
                     return Ok(WriteOutcome::Stale);
                 }
                 file.write_and_refresh(offset, &data, &mut identity)?
             };
-            file.sync(snapshot.seq)?;
+            if sync == WriteSync::Durable {
+                file.sync(SyncTarget::Write(snapshot.seq))?;
+            }
             Ok(WriteOutcome::Written(snapshot.metadata))
         })
         .await?
@@ -300,15 +398,28 @@ impl OpenFile {
         Ok(WriteSnapshot { metadata, seq })
     }
 
-    fn sync(&self, target_seq: u64) -> io::Result<()> {
+    /// Flushes the entire descriptor without rechecking its path. Only a sync
+    /// started after this request entered can satisfy it.
+    pub(super) async fn sync_all(&self) -> io::Result<()> {
+        let epoch = self.0.started_epoch.load(Ordering::Acquire);
+        let file = self.clone();
+        tokio::task::spawn_blocking(move || file.sync(SyncTarget::AfterEpoch(epoch))).await?
+    }
+
+    /// Returns whether a sync on this descriptor has failed.
+    pub(super) fn has_sync_failed(&self) -> bool {
+        self.0.sync_failed.load(Ordering::Acquire)
+    }
+
+    fn sync(&self, target: SyncTarget) -> io::Result<()> {
         // Linux reports writeback errors once per open file description. Only
         // one sync runs at a time, but already-covered writers need not wait for it.
         let mut state = self.0.sync_state.lock().expect("lock is poisoned");
         loop {
-            if self.0.sync_failed.load(Ordering::Acquire) {
+            if self.has_sync_failed() {
                 return Err(io::Error::other("cached file previously failed to sync"));
             }
-            if state.synced_seq >= target_seq {
+            if state.covers(target) {
                 return Ok(());
             }
             if !state.in_progress {
@@ -318,19 +429,51 @@ impl OpenFile {
             state = self.0.sync_done.wait(state).expect("lock is poisoned");
         }
         let covered_seq = self.0.write_seq.load(Ordering::Acquire);
+        let epoch = self.0.started_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         drop(state);
 
-        let result = self.0.file.sync_all();
+        let result = self.sync_file();
         let mut state = self.0.sync_state.lock().expect("lock is poisoned");
         state.in_progress = false;
         if result.is_ok() {
             state.synced_seq = state.synced_seq.max(covered_seq);
+            state.completed_epoch = epoch;
         } else {
             self.0.sync_failed.store(true, Ordering::Release);
         }
         drop(state);
         self.0.sync_done.notify_all();
         result
+    }
+
+    fn sync_file(&self) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            let pause = self.0.sync_pause.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause.entered.send(()).unwrap();
+                pause.release.recv().unwrap();
+            }
+        }
+        #[cfg(test)]
+        if self.0.fail_next_sync.swap(false, Ordering::Relaxed) {
+            return Err(ErrorKind::StorageFull.into());
+        }
+        self.0.file.sync_all()
+    }
+
+    #[cfg(test)]
+    pub(in crate::mirror) fn fail_next_sync(&self) {
+        self.0.fail_next_sync.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(in crate::mirror) fn pause_next_sync(
+        &self,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self.0.sync_pause.lock().unwrap() = Some(SyncPause { entered, release });
     }
 
     /// Checks whether two handles share the same open descriptor.

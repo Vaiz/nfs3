@@ -1,10 +1,8 @@
-use std::path::PathBuf;
-
 use super::*;
-use crate::mirror::open_file::WriteOpen;
+use crate::mirror::open_file::FileOpen;
 
-fn miss(cache: &FileCache, id: FileHandleU64) -> VacantEntry<'_> {
-    let Lookup::Miss(entry) = cache.lookup(id) else {
+async fn miss(cache: &FileCache, id: FileHandleU64) -> VacantEntry<'_> {
+    let Lookup::Miss(entry) = cache.lookup(id).await else {
         panic!("expected a cache miss");
     };
     entry
@@ -12,20 +10,10 @@ fn miss(cache: &FileCache, id: FileHandleU64) -> VacantEntry<'_> {
 
 async fn open_test_file(path: PathBuf) -> OpenFile {
     std::fs::write(&path, b"data").unwrap();
-    OpenFile::open_read(path).await.unwrap()
-}
-
-#[tokio::test]
-async fn invalidation_does_not_panic_twice_during_unwind() {
-    let cache = FileCache::new();
-    let paths = [Path::new("file")];
-    let unwind = std::panic::catch_unwind(|| {
-        let _invalidation = PathInvalidation::new(&cache, &paths);
-        let _state = cache.state.lock().unwrap();
-        panic!("poison the cache");
-    });
-    assert!(unwind.is_err());
-    assert!(cache.state.is_poisoned());
+    let FileOpen::Opened(file) = OpenFile::open_read(path).await.unwrap() else {
+        panic!("expected a regular file");
+    };
+    file
 }
 
 #[tokio::test]
@@ -37,13 +25,13 @@ async fn hits_reuse_the_file_and_capacity_evicts_the_least_recently_used() {
     let first = FileHandleU64::new(2);
     let second = FileHandleU64::new(3);
     let third = FileHandleU64::new(4);
-    let first_open = miss(&cache, first);
-    let racing_open = miss(&cache, first);
+    let first_open = miss(&cache, first).await;
+    let racing_open = miss(&cache, first).await;
     first_open.insert(&file);
-    miss(&cache, second).insert(&other);
+    miss(&cache, second).await.insert(&other);
     racing_open.insert(&other);
     assert_eq!(file.strong_count(), 1);
-    assert!(matches!(cache.lookup(second), Lookup::Hit(_)));
+    assert!(matches!(cache.lookup(second).await, Lookup::Hit(_)));
     {
         let mut state = cache.state.lock().unwrap();
         let now = Instant::now();
@@ -53,16 +41,16 @@ async fn hits_reuse_the_file_and_capacity_evicts_the_least_recently_used() {
         }
     }
 
-    let Lookup::Hit(found) = cache.lookup(first) else {
+    let Lookup::Hit(found) = cache.lookup(first).await else {
         panic!("expected a cache hit");
     };
     assert!(other.ptr_eq(found.file()));
     drop(found);
 
-    miss(&cache, third).insert(&other);
-    assert!(matches!(cache.lookup(first), Lookup::Hit(_)));
-    assert!(matches!(cache.lookup(second), Lookup::Miss(_)));
-    assert!(matches!(cache.lookup(third), Lookup::Hit(_)));
+    miss(&cache, third).await.insert(&other);
+    assert!(matches!(cache.lookup(first).await, Lookup::Hit(_)));
+    assert!(matches!(cache.lookup(second).await, Lookup::Miss(_)));
+    assert!(matches!(cache.lookup(third).await, Lookup::Hit(_)));
 }
 
 #[tokio::test]
@@ -73,7 +61,7 @@ async fn reaper_releases_unused_files_before_lookup_misses() {
     let idle_timeout = Duration::from_millis(40);
     let cache = FileCache::with_limits(idle_timeout, DEFAULT_MAX_CAPACITY);
     let idle = FileHandleU64::new(2);
-    miss(&cache, idle).insert(&file);
+    miss(&cache, idle).await.insert(&file);
     let inserted_at = cache.state.lock().unwrap().entries[&idle].last_used;
 
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -84,7 +72,7 @@ async fn reaper_releases_unused_files_before_lookup_misses() {
     .await
     .expect("reaper should release the idle file without a lookup");
     assert!(inserted_at.elapsed() >= idle_timeout);
-    assert!(matches!(cache.lookup(idle), Lookup::Miss(_)));
+    assert!(matches!(cache.lookup(idle).await, Lookup::Miss(_)));
     assert_eq!(file.strong_count(), 1);
 }
 
@@ -95,7 +83,7 @@ async fn a_hit_refreshes_an_idle_entry_before_it_is_reaped() {
     let idle_timeout = Duration::from_secs(1);
     let cache = FileCache::with_limits(idle_timeout, DEFAULT_MAX_CAPACITY);
     let id = FileHandleU64::new(2);
-    miss(&cache, id).insert(&file);
+    miss(&cache, id).await.insert(&file);
     let previous_use = {
         let mut state = cache.state.lock().unwrap();
         let original_use = Instant::now().checked_sub(idle_timeout).unwrap();
@@ -103,7 +91,7 @@ async fn a_hit_refreshes_an_idle_entry_before_it_is_reaped() {
         original_use
     };
 
-    assert!(matches!(cache.lookup(id), Lookup::Hit(_)));
+    assert!(matches!(cache.lookup(id).await, Lookup::Hit(_)));
     let after_hit = Instant::now();
     let expired = {
         let mut state = cache.state.lock().unwrap();
@@ -122,52 +110,58 @@ async fn a_hit_refreshes_an_idle_entry_before_it_is_reaped() {
 }
 
 #[tokio::test]
-async fn both_invalidations_reject_concurrent_inserts() {
+async fn retirement_rejects_older_insertion_slots() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file");
     let file = open_test_file(path).await;
     let cache = FileCache::new();
     let id = FileHandleU64::new(2);
 
-    let entry = miss(&cache, id);
-    miss(&cache, id).insert(&file).unwrap().remove();
+    let entry = miss(&cache, id).await;
+    miss(&cache, id).await.insert(&file).unwrap().remove();
     assert!(entry.insert(&file).is_none());
 
-    let entry = miss(&cache, id);
-    let paths = [file.path()];
-    let racing_entry = cache
-        .with_invalidated_paths(&paths, async {
-            assert!(entry.insert(&file).is_none());
-            let racing_entry = miss(&cache, id);
-            miss(&cache, id).insert(&file);
-            assert!(matches!(cache.lookup(id), Lookup::Hit(_)));
-            racing_entry
-        })
-        .await;
     assert_eq!(file.strong_count(), 1);
-    assert!(racing_entry.insert(&file).is_none());
-    assert!(matches!(cache.lookup(id), Lookup::Miss(_)));
+    assert!(matches!(cache.lookup(id).await, Lookup::Miss(_)));
 }
 
 #[tokio::test]
-async fn cancellation_evicts_files_cached_during_mutation() {
+async fn cancelled_replacement_still_orders_child_failure_after_bookkeeping() {
     let dir = tempfile::tempdir().unwrap();
-    let file = open_test_file(dir.path().join("file")).await;
+    let path = dir.path().join("new");
+    let child = path.join("child");
     let cache = FileCache::new();
     let id = FileHandleU64::new(2);
-    let paths = [file.path()];
-    let was_cached = {
-        let mut mutation = std::pin::pin!(cache.with_invalidated_paths(&paths, async {
-            miss(&cache, id).insert(&file);
-            std::future::pending::<()>().await;
-        }));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(mutation.as_mut().poll(&mut cx).is_pending());
-        matches!(cache.lookup(id), Lookup::Hit(_))
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let mut replacement = Box::pin(cache.with_replaced_path(path, |path| async move {
+        tokio::fs::create_dir(path).await.unwrap();
+        entered.send(()).unwrap();
+        wait.await.unwrap();
+        Ok::<_, ()>(())
+    }));
+    assert_pending(replacement.as_mut());
+    started.await.unwrap();
+    drop(replacement);
+
+    let mut lookup = std::pin::pin!(cache.lookup(id));
+    assert_pending(lookup.as_mut());
+    release.send(()).unwrap();
+    let Lookup::Miss(slot) = lookup.await else {
+        panic!("expected a cache miss");
     };
-    assert!(was_cached);
-    assert!(matches!(cache.lookup(id), Lookup::Miss(_)));
-    assert_eq!(file.strong_count(), 1);
+    let failed = failed_file(child).await;
+    slot.insert(&failed).unwrap().remove();
+    assert!(FileCache::has_sync_failed_in(
+        &cache.state,
+        id,
+        failed.path()
+    ));
+}
+
+fn assert_pending<T>(future: std::pin::Pin<&mut impl Future<Output = T>>) {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(future.poll(&mut cx).is_pending());
 }
 
 #[tokio::test]
@@ -185,24 +179,22 @@ async fn invalidating_multiple_paths_evicts_descendants_but_not_siblings() {
         let path = dir.path().join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let file = open_test_file(path).await;
-        miss(&cache, handle).insert(&file);
+        miss(&cache, handle).await.insert(&file);
         files.push(file);
     }
 
     let path = dir.path().join("dir");
     let other = dir.path().join("other");
-    let paths: [&Path; 2] = [&path, &other];
     cache
-        .with_invalidated_paths(&paths, async {
+        .with_renamed_paths(path, other, |_, _| async move {
             assert_eq!(files[0].strong_count(), 1);
             assert_eq!(files[1].strong_count(), 1);
             assert_eq!(files[3].strong_count(), 1);
-            assert!(matches!(
-                cache.lookup(FileHandleU64::new(4)),
-                Lookup::Hit(_)
-            ));
+            assert_eq!(files[2].strong_count(), 2);
+            Ok::<_, ()>(RenameOutcome::Renamed)
         })
-        .await;
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -210,26 +202,176 @@ async fn stale_read_entries_cannot_evict_or_downgrade_a_writable_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file");
     let read_only = open_test_file(path.clone()).await;
-    let WriteOpen::Opened(writable) = OpenFile::open_write(path).await.unwrap() else {
+    let FileOpen::Opened(writable) = OpenFile::open_write(path).await.unwrap() else {
         panic!("expected a writable descriptor");
     };
     let cache = FileCache::new();
     let id = FileHandleU64::new(2);
-    let racing_read = miss(&cache, id);
-    let stale = miss(&cache, id).insert(&read_only).unwrap();
-    let Lookup::Hit(failed_read) = cache.lookup(id) else {
+    let racing_read = miss(&cache, id).await;
+    let stale = miss(&cache, id).await.insert(&read_only).unwrap();
+    let Lookup::Hit(failed_read) = cache.lookup(id).await else {
         panic!("expected a read-only hit");
     };
-    let Lookup::Miss(upgrade) = cache.lookup_writable(id) else {
+    let Lookup::Miss(upgrade) = cache.lookup_writable(id).await else {
         panic!("expected a slot to upgrade the read-only descriptor");
+    };
+    let Lookup::Miss(racing_write) = cache.lookup_writable(id).await else {
+        panic!("expected a second slot before the upgrade");
+    };
+    let FileOpen::Opened(other) = OpenFile::open_write(writable.path().to_path_buf())
+        .await
+        .unwrap()
+    else {
+        panic!("expected a second writable descriptor");
     };
     upgrade.insert(&writable).unwrap();
 
+    assert!(racing_write.insert(&other).is_none());
+    assert_eq!(other.strong_count(), 1);
     assert!(racing_read.insert(&read_only).is_none());
     assert!(stale.evict_for_reopen().insert(&read_only).is_none());
     failed_read.remove();
-    let Lookup::Hit(current) = cache.lookup_writable(id) else {
+    let Lookup::Hit(current) = cache.lookup_writable(id).await else {
         panic!("expected the writable descriptor to stay cached");
     };
     assert!(current.file().ptr_eq(&writable));
+}
+
+async fn failed_file(path: PathBuf) -> OpenFile {
+    std::fs::write(&path, b"data").unwrap();
+    let FileOpen::Opened(file) = OpenFile::open_write(path).await.unwrap() else {
+        panic!("expected a writable descriptor");
+    };
+    file.fail_next_sync();
+    assert!(file.sync_all().await.is_err());
+    file
+}
+
+#[tokio::test]
+async fn every_descriptor_removal_preserves_its_sync_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let failed = failed_file(dir.path().join("failed")).await;
+    let other = open_test_file(dir.path().join("other")).await;
+    let id = FileHandleU64::new(2);
+    for removal in ["uncached", "retire", "remove", "reopen", "lru", "idle"] {
+        let cache = FileCache::with_limits(DEFAULT_IDLE_TIMEOUT, NonZeroUsize::MIN);
+        if removal == "uncached" {
+            FileCache::retire_in(&cache.state, id, &failed);
+        } else {
+            let occupied = miss(&cache, id).await.insert(&failed).unwrap();
+            match removal {
+                "retire" => {
+                    FileCache::retire_in(&cache.state, id, &failed);
+                }
+                "remove" => occupied.remove(),
+                "reopen" => drop(occupied.evict_for_reopen().insert(&other).unwrap()),
+                "lru" => drop(
+                    miss(&cache, FileHandleU64::new(3))
+                        .await
+                        .insert(&other)
+                        .unwrap(),
+                ),
+                "idle" => {
+                    let expired = cache
+                        .state
+                        .lock()
+                        .unwrap()
+                        .take_expired(Instant::now() + DEFAULT_IDLE_TIMEOUT, DEFAULT_IDLE_TIMEOUT);
+                    assert_eq!(expired.len(), 1);
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert!(
+            FileCache::has_sync_failed_in(&cache.state, id, failed.path()),
+            "failure lost by removal {removal}"
+        );
+        assert!(matches!(cache.lookup_writable(id).await, Lookup::Miss(_)));
+    }
+}
+
+#[tokio::test]
+async fn only_successful_path_invalidation_clears_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let below = dir.path().join("below");
+    std::fs::create_dir(&below).unwrap();
+    let file = failed_file(below.join("file")).await;
+    let sibling = failed_file(dir.path().join("sibling")).await;
+    let id = FileHandleU64::new(2);
+    let sibling_id = FileHandleU64::new(4);
+    let cache = FileCache::new();
+    FileCache::retire_in(&cache.state, sibling_id, &sibling);
+    miss(&cache, id).await.insert(&file).unwrap();
+    let result = cache
+        .with_replaced_path(below.clone(), |_| {
+            std::future::ready(Err::<(), _>("failed mutation"))
+        })
+        .await;
+    assert_eq!(result, Err("failed mutation"));
+    assert!(matches!(cache.lookup(id).await, Lookup::Miss(_)));
+    assert!(FileCache::has_sync_failed_in(&cache.state, id, file.path()));
+
+    cache
+        .with_replaced_path(below, |_| std::future::ready(Ok::<_, ()>(())))
+        .await
+        .unwrap();
+    assert!(!FileCache::has_sync_failed_in(
+        &cache.state,
+        id,
+        file.path()
+    ));
+    assert!(FileCache::has_sync_failed_in(
+        &cache.state,
+        sibling_id,
+        sibling.path()
+    ));
+}
+
+#[tokio::test]
+async fn rename_relocates_source_failures() {
+    for suffix in ["", "file"] {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("a");
+        let to = dir.path().join("b");
+        if !suffix.is_empty() {
+            std::fs::create_dir(&from).unwrap();
+            std::fs::create_dir(&to).unwrap();
+        }
+        let file_path = |path: &Path| {
+            if suffix.is_empty() {
+                path.to_path_buf()
+            } else {
+                path.join(suffix)
+            }
+        };
+        let source = failed_file(file_path(&from)).await;
+        let dest_path = file_path(&to);
+        let cache = FileCache::new();
+        let source_id = FileHandleU64::new(2);
+        let dest_id = FileHandleU64::new(3);
+        FileCache::retire_in(&cache.state, source_id, &source);
+        for (from, to, old, moved) in [
+            (&from, &to, source.path(), dest_path.as_path()),
+            (&to, &from, dest_path.as_path(), source.path()),
+            (&from, &to, source.path(), dest_path.as_path()),
+        ] {
+            cache
+                .with_renamed_paths(from.clone(), to.clone(), |_, _| {
+                    std::future::ready(Ok::<_, ()>(RenameOutcome::Renamed))
+                })
+                .await
+                .unwrap();
+            assert!(!FileCache::has_sync_failed_in(&cache.state, source_id, old));
+            assert!(FileCache::has_sync_failed_in(&cache.state, dest_id, moved));
+        }
+        cache
+            .with_replaced_path(to, |_| std::future::ready(Ok::<_, ()>(())))
+            .await
+            .unwrap();
+        assert!(!FileCache::has_sync_failed_in(
+            &cache.state,
+            dest_id,
+            &dest_path
+        ));
+    }
 }

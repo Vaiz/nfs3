@@ -1,14 +1,51 @@
 use std::fs::{File, Metadata, OpenOptions};
-use std::io;
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use super::{OpenedWriteFile, open_write_with_options};
+
+pub(super) fn same_inode(a: &Metadata, b: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+// Nonblocking opens avoid waiting for a FIFO swapped in after the metadata check.
+// The flag has no effect on regular-file I/O on local Unix filesystems.
+pub(super) fn open_read_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
+pub(super) fn open_for_create(path: &Path) -> io::Result<File> {
+    match OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENXIO | libc::ELOOP)) => {
+            Err(ErrorKind::AlreadyExists.into())
+        }
+        result => result,
+    }
+}
 
 pub(super) fn open_regular_write_file(
     path: &Path,
     _link_meta: &Metadata,
 ) -> io::Result<Option<OpenedWriteFile>> {
-    let opened = open_write_with_options(path, OpenOptions::new())?;
+    let mut options = OpenOptions::new();
+    options.custom_flags(libc::O_NONBLOCK);
+    let opened = match open_write_with_options(path, options) {
+        Ok(opened) => opened,
+        Err(error) if error.raw_os_error() == Some(libc::ENXIO) => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let recheck = std::fs::symlink_metadata(path)?;
     if !opened.metadata.is_file() {
         return Ok(None);
