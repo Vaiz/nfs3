@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/Vaiz/nfs3/compare/cargo-nfs3-server-v0.3.0...cargo-nfs3-server-v0.3.1) - 2026-12-12
+
+### Other
+
+- update Cargo.lock dependencies
+
 ## [0.3.0](https://github.com/Vaiz/nfs3/compare/cargo-nfs3-server-v0.2.3...cargo-nfs3-server-v0.3.0) - 2026-12-06
 
 ### Changed
