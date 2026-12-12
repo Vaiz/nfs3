@@ -116,6 +116,15 @@ This project follows strict code quality standards:
 - **Respect error contracts**: if an error terminates an operation and invalidates
   its iterator or cursor, discard that state rather than caching it for reuse.
   Preserve existing optional-result semantics and failure diagnostics.
+- **Keep sharing internal**: if a type is always shared, make it cheap-`Clone` (`Arc` field inside) and
+  take `&self`. Don't return `Arc<Self>`, take `self: &Arc<Self>`, or wrap a type that already holds an `Arc`.
+  Constructors return `Self`; background tasks capture an inner `Arc` of state, not `Weak<Self>`.
+- **Name results**: return a struct with named fields, not `(T, bool)` tuples.
+- **Return what callers use**: if the only caller converts the result (`.into()`, `Bytes::from`), return that type.
+- **Map errors at the boundary**: internal modules use `io::Error`/own errors; convert to `nfsstat3` in `Fs` only.
+- **Existing code is not a precedent**: check std at the MSRV before copying a local pattern or hand-rolling a loop.
+- **Same side-effects on every path**: when cache/state invalidation follows an operation, apply it consistently
+  on success and error paths across all sibling operations.
 
 ### 6. Documentation Placement and Audience
 
