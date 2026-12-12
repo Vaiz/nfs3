@@ -2,6 +2,7 @@
 #![doc = include_str!("../README.md")]
 
 mod context;
+mod export_path;
 mod mount_handlers;
 pub(crate) mod nfs_ext;
 mod nfs_handlers;

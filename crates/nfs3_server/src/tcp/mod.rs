@@ -5,14 +5,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow;
-use nfs3_types::mount::dirpath;
-use nfs3_types::xdr_codec::BoundedOpaque;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tracing::{debug, info};
 
-use crate::context::{RPCContext, normalized_export_path, root_read_limit};
+use crate::context::{RPCContext, root_read_limit};
+use crate::export_path::ExportPath;
 use crate::rpcwire::messages::RpcRecordReader;
 use crate::rpcwire::read_and_dispatch_loop;
 use crate::transaction_tracker::TransactionTracker;
@@ -27,7 +26,6 @@ pub use builder::Builder;
 
 // Shared budget for running RPC calls and completed replies waiting to be written.
 const REPLY_QUEUE_CAPACITY: usize = 16;
-static DEFAULT_EXPORT_PATH: dirpath<'static> = dirpath(BoundedOpaque::from_array(b"/"));
 
 /// A NFS Tcp Connection Handler
 pub struct NFSTcpListener<T: NfsFileSystem + 'static> {
@@ -35,7 +33,7 @@ pub struct NFSTcpListener<T: NfsFileSystem + 'static> {
     local_addr: SocketAddr,
     arcfs: Arc<T>,
     mount_signal: Option<mpsc::Sender<bool>>,
-    export_path: dirpath<'static>,
+    export_path: ExportPath,
     max_rpc_record_size: Option<NonZeroUsize>,
     transaction_tracker: Arc<TransactionTracker>,
     read_limit: u32,
@@ -126,7 +124,7 @@ impl<T: NfsFileSystem + 'static> NFSTcpListener<T> {
     async fn new(
         listener: TcpListener,
         fs: T,
-        export_path: dirpath<'static>,
+        export_path: ExportPath,
         generation_number: Option<u64>,
         max_rpc_record_size: Option<NonZeroUsize>,
     ) -> io::Result<Self> {
@@ -207,14 +205,8 @@ impl<T: NfsFileSystem + 'static> NFSTcpListener<T> {
                         num_tries_left -= 1;
                     }
                     Ok(listener) => {
-                        return Self::new(
-                            listener,
-                            fs,
-                            DEFAULT_EXPORT_PATH.clone(),
-                            generation_number,
-                            None,
-                        )
-                        .await;
+                        return Self::new(listener, fs, ExportPath::ROOT, generation_number, None)
+                            .await;
                     }
                 }
             }
@@ -223,14 +215,7 @@ impl<T: NfsFileSystem + 'static> NFSTcpListener<T> {
             // Otherwise, try this.
             Self::bind_legacy_addr(ip, port).await?
         };
-        Self::new(
-            listener,
-            fs,
-            DEFAULT_EXPORT_PATH.clone(),
-            generation_number,
-            None,
-        )
-        .await
+        Self::new(listener, fs, ExportPath::ROOT, generation_number, None).await
     }
 
     async fn bind_legacy_addr(ip: &str, port: u16) -> io::Result<TcpListener> {
@@ -265,6 +250,6 @@ impl<T: NfsFileSystem + 'static> NFSTcpListener<T> {
     #[deprecated(note = "Use Builder::export_name before binding")]
     pub fn with_export_name<S: AsRef<str>>(&mut self, export_name: S) {
         self.export_path =
-            normalized_export_path(export_name.as_ref()).unwrap_or_else(|err| panic!("{err}"));
+            ExportPath::try_new(export_name.as_ref()).unwrap_or_else(|err| panic!("{err}"));
     }
 }

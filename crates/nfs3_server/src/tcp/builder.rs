@@ -2,12 +2,11 @@ use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 
-use nfs3_types::mount::dirpath;
 use tokio::net::TcpListener;
 use tracing::info;
 
-use super::{DEFAULT_EXPORT_PATH, NFSTcpListener};
-use crate::context::normalized_export_path;
+use super::NFSTcpListener;
+use crate::export_path::ExportPath;
 use crate::vfs::adapters::ReadOnlyAdapter;
 use crate::vfs::{NfsFileSystem, NfsReadFileSystem};
 
@@ -15,7 +14,7 @@ use crate::vfs::{NfsFileSystem, NfsReadFileSystem};
 #[must_use]
 pub struct Builder<FS = ()> {
     fs: FS,
-    export_path: io::Result<dirpath<'static>>,
+    export_path: io::Result<ExportPath>,
     generation_number: Option<u64>,
     max_rpc_record_size: Option<NonZeroUsize>,
 }
@@ -24,7 +23,7 @@ impl Default for Builder {
     fn default() -> Self {
         Self {
             fs: (),
-            export_path: Ok(DEFAULT_EXPORT_PATH.clone()),
+            export_path: Ok(ExportPath::ROOT),
             generation_number: None,
             max_rpc_record_size: None,
         }
@@ -63,7 +62,7 @@ impl<FS> Builder<FS> {
     /// For example, `data` and `/data/` both export at `/data`.
     /// [`Builder::bind`] rejects normalized paths longer than 1,024 bytes.
     pub fn export_name(mut self, name: impl AsRef<str>) -> Self {
-        self.export_path = normalized_export_path(name.as_ref());
+        self.export_path = ExportPath::try_new(name.as_ref());
         self
     }
 

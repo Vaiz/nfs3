@@ -84,14 +84,7 @@ where
     };
 
     debug!("mountproc3_mnt({xid},{utf8path})");
-    let export_path = match std::str::from_utf8(&context.export_path.0) {
-        Ok(path) => path,
-        Err(err) => {
-            error!("{xid} --> invalid configured export path: {err}");
-            return mountres3::Err(mountstat3::MNT3ERR_SERVERFAULT);
-        }
-    };
-    let path = if let Some(path) = utf8path.strip_prefix(export_path) {
+    let path = if let Some(path) = utf8path.strip_prefix(context.export_path.as_str()) {
         path.trim_start_matches('/').trim_end_matches('/').trim()
     } else {
         // invalid export
@@ -158,7 +151,7 @@ where
     T: crate::vfs::NfsFileSystem,
 {
     List(vec![export_node {
-        ex_dir: context.export_path,
+        ex_dir: context.export_path.into_dirpath(),
         ex_groups: List::default(),
     }])
 }
