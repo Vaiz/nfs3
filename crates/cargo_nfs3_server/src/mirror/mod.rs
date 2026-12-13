@@ -46,8 +46,13 @@ pub struct Fs {
 
 impl Fs {
     pub fn new(root: impl AsRef<Path>) -> Self {
+        let root = root.as_ref();
+        let root = std::fs::canonicalize(root).unwrap_or_else(|error| {
+            debug!(path = %root.display(), %error, "could not canonicalize export root");
+            root.to_path_buf()
+        });
         Self {
-            cache: SymbolsCache::new(root.as_ref().to_path_buf()),
+            cache: SymbolsCache::new(root),
             file_cache: FileCache::new(),
             iterator_cache: IteratorCache::new(),
         }
