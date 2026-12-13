@@ -1,7 +1,6 @@
 use std::net::SocketAddr;
 use std::ops::Deref;
 use std::sync::Arc;
-use std::time::Duration;
 
 use derive_where::derive_where;
 use tokio::sync::mpsc;
@@ -13,7 +12,7 @@ use crate::vfs::handle::FileHandleConverter;
 
 /// Shared state for RPC handlers on one connection.
 #[derive_where(Clone, Debug)]
-pub struct RPCContext<T: NfsFileSystem>(Arc<ConnectionContext<T>>);
+pub(crate) struct RPCContext<T: NfsFileSystem>(Arc<ConnectionContext<T>>);
 
 impl<T: NfsFileSystem> RPCContext<T> {
     pub(crate) fn new(
@@ -31,21 +30,17 @@ impl<T: NfsFileSystem> RPCContext<T> {
             vfs,
             mount_signal,
             export_path,
-            transactions: TransactionTracker::new(Duration::from_secs(60), 256, 2048),
+            transactions: TransactionTracker::new(),
             read_limit,
             file_handle_converter,
         }))
     }
 }
 
-#[cfg(feature = "__test_reexports")]
+#[cfg(any(all(test, feature = "memfs"), feature = "__test_reexports"))]
 impl<T: NfsFileSystem + 'static> RPCContext<T> {
     /// Builds a loopback connection context for tests.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if querying FSINFO or normalizing the export path fails.
-    pub async fn test_ctx(export_name: &str, vfs: Arc<T>) -> std::io::Result<Self> {
+    pub(crate) async fn test_ctx(export_name: &str, vfs: Arc<T>) -> std::io::Result<Self> {
         let read_limit = root_read_limit(&*vfs).await?;
         Ok(Self::new(
             2049,
@@ -59,8 +54,8 @@ impl<T: NfsFileSystem + 'static> RPCContext<T> {
     }
 
     /// Returns the wire handle for the root directory.
-    #[must_use]
-    pub fn root_dir(&self) -> nfs3_types::nfs3::nfs_fh3 {
+    #[cfg(feature = "__test_reexports")]
+    pub(crate) fn root_dir(&self) -> nfs3_types::nfs3::nfs_fh3 {
         self.file_handle_converter.fh_to_nfs(&self.vfs.root_dir())
     }
 }
@@ -75,13 +70,14 @@ impl<T: NfsFileSystem> Deref for RPCContext<T> {
 
 /// The dereference target of the shared RPC context.
 #[derive_where(Debug)]
-pub struct ConnectionContext<T: NfsFileSystem> {
+pub(crate) struct ConnectionContext<T: NfsFileSystem> {
     pub(crate) local_port: u16,
     pub(crate) client_addr: SocketAddr,
     #[derive_where(skip(Debug))]
     pub(crate) vfs: Arc<T>,
     pub(crate) mount_signal: Option<mpsc::Sender<bool>>,
     pub(crate) export_path: ExportPath,
+    #[derive_where(skip(Debug))]
     pub(crate) transactions: TransactionTracker,
     pub(crate) read_limit: u32,
     #[derive_where(skip(Debug))]

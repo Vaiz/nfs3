@@ -1,145 +1,133 @@
-use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Detects retransmissions within one connection.
-#[derive(Debug)]
+const DEFAULT_RETENTION_PERIOD: Duration = Duration::from_secs(60);
+const DEFAULT_TRIM_LIMIT: usize = 2048;
+
+/// Detects retransmissions within a single TCP connection.
+///
+/// The server does not cache replies as described in RFC 1813. Suppressing a
+/// retransmission after a reconnect could leave the client waiting for a reply
+/// it can no longer receive, so deduplication state is discarded when the
+/// connection closes.
 pub(crate) struct TransactionTracker {
     state: Mutex<TransactionState>,
-}
-
-impl TransactionTracker {
-    pub(crate) const fn new(
-        retention_period: Duration,
-        max_active_transactions: u16,
-        trim_limit: usize,
-    ) -> Self {
-        Self {
-            state: Mutex::new(TransactionState {
-                transactions: VecDeque::new(),
-                retention_period,
-                active_transactions: 0,
-                max_active_transactions,
-                trim_limit,
-            }),
-        }
-    }
-
-    pub(crate) fn start(
-        &self,
-        xid: u32,
-        _now: Instant,
-    ) -> Result<TransactionLock<'_>, TransactionError> {
-        let mut state = self.state.lock().expect("lock is poisoned");
-        let Err(index) = state.find(xid) else {
-            return Err(TransactionError::AlreadyExists);
-        };
-        if state.active_transactions >= state.max_active_transactions {
-            return Err(TransactionError::TooManyRequests);
-        }
-
-        state.transactions.insert(
-            index,
-            Transaction {
-                xid,
-                status: TransactionStatus::InProgress,
-            },
-        );
-        state.active_transactions += 1;
-        state.trim_completed();
-        Ok(TransactionLock { tracker: self, xid })
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum TransactionError {
-    AlreadyExists,
-    TooManyRequests,
-}
-
-#[derive(Debug)]
-struct TransactionState {
-    // XID order supports lookup and approximates age; clients can send XIDs out of order.
-    transactions: VecDeque<Transaction>,
     retention_period: Duration,
-    active_transactions: u16,
-    // Defensive cap: the TCP reply budget limits dispatch before this cap is reached.
-    max_active_transactions: u16,
     trim_limit: usize,
 }
 
-impl TransactionState {
-    fn find(&self, xid: u32) -> Result<usize, usize> {
-        self.transactions.binary_search_by_key(&xid, |tx| tx.xid)
-    }
-
-    fn trim_completed(&mut self) {
-        while self.transactions.len() > self.trim_limit {
-            let Some(index) = self
-                .transactions
-                .iter()
-                .position(|tx| matches!(tx.status, TransactionStatus::Completed(_)))
-            else {
-                break;
-            };
-            self.transactions.remove(index);
+impl TransactionTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(TransactionState::default()),
+            retention_period: DEFAULT_RETENTION_PERIOD,
+            trim_limit: DEFAULT_TRIM_LIMIT,
         }
     }
 
-    fn complete(&mut self, xid: u32, now: Instant) {
-        let index = self.find(xid).expect("active transaction is tracked");
-        self.transactions[index].status = TransactionStatus::Completed(now);
-        self.active_transactions -= 1;
-        while self
-            .transactions
-            .front()
-            .is_some_and(|tx| tx.is_stale(now, self.retention_period))
-        {
-            self.transactions.pop_front();
+    #[cfg(test)]
+    fn with_config(retention_period: Duration, trim_limit: usize) -> Self {
+        Self {
+            retention_period,
+            trim_limit,
+            ..Self::new()
+        }
+    }
+
+    pub(crate) fn start(&self, xid: u32) -> Option<TransactionGuard<'_>> {
+        let mut state = self.state.lock().expect("lock is poisoned");
+        match state.entries.entry(xid) {
+            Entry::Vacant(entry) => {
+                entry.insert(TransactionStatus::InProgress);
+            }
+            Entry::Occupied(entry) => {
+                if matches!(entry.get(), TransactionStatus::InProgress) {
+                    return None;
+                }
+                self.prune_expired(&mut state, Instant::now());
+                let Entry::Vacant(entry) = state.entries.entry(xid) else {
+                    return None;
+                };
+                entry.insert(TransactionStatus::InProgress);
+            }
+        }
+        Some(TransactionGuard { tracker: self, xid })
+    }
+
+    fn prune_expired(&self, state: &mut TransactionState, now: Instant) {
+        while state.completed_order.front().is_some_and(|&xid| {
+            now.saturating_duration_since(state.completed_at(xid)) > self.retention_period
+        }) {
+            state.evict_oldest_completion();
         }
     }
 }
 
-#[derive(Debug)]
+#[derive(Default)]
+struct TransactionState {
+    entries: HashMap<u32, TransactionStatus>,
+    completed_order: VecDeque<u32>,
+}
+
+impl TransactionState {
+    fn completed_at(&self, xid: u32) -> Instant {
+        match self.entries.get(&xid) {
+            Some(TransactionStatus::Completed(at)) => *at,
+            _ => panic!("completion queue must reference a completed transaction"),
+        }
+    }
+
+    fn complete(&mut self, xid: u32, mut now: Instant) {
+        if let Some(&last_xid) = self.completed_order.back() {
+            // Mutex acquisition can reorder timestamps sampled by different threads.
+            now = now.max(self.completed_at(last_xid));
+        }
+        *self
+            .entries
+            .get_mut(&xid)
+            .expect("active transaction is tracked") = TransactionStatus::Completed(now);
+        self.completed_order.push_back(xid);
+    }
+
+    fn evict_oldest_completion(&mut self) -> bool {
+        let Some(xid) = self.completed_order.pop_front() else {
+            return false;
+        };
+        self.entries
+            .remove(&xid)
+            .expect("completed transaction is tracked");
+        true
+    }
+}
+
 enum TransactionStatus {
     InProgress,
     Completed(Instant),
 }
 
-#[derive(Debug)]
-struct Transaction {
-    xid: u32,
-    status: TransactionStatus,
-}
-
-impl Transaction {
-    fn is_stale(&self, now: Instant, max_age: Duration) -> bool {
-        match self.status {
-            TransactionStatus::InProgress => false,
-            TransactionStatus::Completed(tx_time) => {
-                now.saturating_duration_since(tx_time) > max_age
-            }
-        }
-    }
-}
-
-/// Marks an RPC complete when its handler exits.
-#[derive(Debug)]
+/// Marks an RPC complete when its handler exits normally or is cancelled.
 #[must_use]
-pub(crate) struct TransactionLock<'a> {
+pub(crate) struct TransactionGuard<'a> {
     tracker: &'a TransactionTracker,
     xid: u32,
 }
 
-impl Drop for TransactionLock<'_> {
+impl Drop for TransactionGuard<'_> {
     fn drop(&mut self) {
-        let state = self.tracker.state.lock();
-        if state.is_err() && std::thread::panicking() {
+        if std::thread::panicking() {
             return;
         }
-        state
-            .expect("lock is poisoned")
-            .complete(self.xid, Instant::now());
+        let now = Instant::now();
+        let mut state = self.tracker.state.lock().expect("lock is poisoned");
+        state.complete(self.xid, now);
+        self.tracker.prune_expired(&mut state, now);
+        while state.entries.len() > self.tracker.trim_limit {
+            if !state.evict_oldest_completion() {
+                break;
+            }
+        }
     }
 }
 
@@ -147,103 +135,76 @@ impl Drop for TransactionLock<'_> {
 mod tests {
     use super::*;
 
-    const RETENTION: Duration = Duration::from_secs(60);
-
     #[test]
-    fn detects_active_and_completed_duplicates_out_of_order_on_one_connection() {
-        let now = Instant::now();
-        let tracker = TransactionTracker::new(RETENTION, 4, 8);
-        let other_connection = TransactionTracker::new(RETENTION, 4, 8);
-        let high = tracker.start(u32::MAX, now).expect("start high XID");
-        let low = tracker.start(0, now).expect("start wrapped XID");
-        let _middle = tracker.start(12, now).expect("start intermediate XID");
-        assert_eq!(
-            tracker.start(u32::MAX, now).expect_err("active duplicate"),
-            TransactionError::AlreadyExists
-        );
-        drop(low);
-        assert_eq!(
-            tracker.start(0, now).expect_err("completed duplicate"),
-            TransactionError::AlreadyExists
-        );
-        let _independent = other_connection
-            .start(0, now)
-            .expect("different connection");
-        drop(high);
-    }
-
-    #[test]
-    fn rejects_at_active_limit_without_claiming_the_xid() {
-        let now = Instant::now();
-        let tracker = TransactionTracker::new(RETENTION, 1, 4);
-        let first = tracker.start(1, now).expect("start first call");
-        assert_eq!(
-            tracker
-                .start(1, now)
-                .expect_err("duplicate takes precedence"),
-            TransactionError::AlreadyExists
-        );
-        assert_eq!(
-            tracker.start(2, now).expect_err("active limit"),
-            TransactionError::TooManyRequests
-        );
-        drop(first);
-        let _second = tracker.start(2, now).expect("completion frees a slot");
-    }
-
-    #[test]
-    fn trims_completed_entries_even_with_an_active_xid_at_the_front() {
-        let now = Instant::now();
-        let tracker = TransactionTracker::new(RETENTION, 2, 3);
-        let _first = tracker.start(1, now).expect("keep the lowest XID active");
-        drop(tracker.start(2, now).expect("start second call"));
-        drop(tracker.start(3, now).expect("start third call"));
-        drop(tracker.start(4, now).expect("start fourth call"));
-
-        for xid in [1, 3, 4] {
-            assert_eq!(
-                tracker.start(xid, now).expect_err("retained XID"),
-                TransactionError::AlreadyExists
-            );
-        }
-        let _reused = tracker.start(2, now).expect("oldest completed XID trimmed");
-    }
-
-    #[test]
-    fn dropping_a_call_prunes_only_the_stale_completed_prefix() {
-        let now = Instant::now();
-        let retention = Duration::from_millis(1);
-        let tracker = TransactionTracker::new(retention, 3, 8);
-        drop(tracker.start(1, now).expect("start first call"));
-        let active = tracker.start(2, now).expect("start second call");
-        drop(tracker.start(3, now).expect("start third call"));
-        let last = tracker.start(4, now).expect("start fourth call");
-
-        let completed_at = now.checked_sub(retention * 2).expect("earlier instant");
-        let mut state = tracker.state.lock().expect("lock is poisoned");
-        state.transactions[0].status = TransactionStatus::Completed(completed_at);
-        state.transactions[2].status = TransactionStatus::Completed(completed_at);
-        drop(state);
-        drop(last);
-        assert_eq!(
-            tracker
-                .start(3, now)
-                .expect_err("active prefix stops pruning"),
-            TransactionError::AlreadyExists
-        );
-        let _reused = tracker.start(1, now).expect("stale prefix was pruned");
+    fn detects_active_and_completed_duplicates_only_on_the_same_connection() {
+        let tracker = TransactionTracker::new();
+        let active = tracker.start(42).expect("start call");
+        assert!(tracker.start(42).is_none());
         drop(active);
+        assert!(tracker.start(42).is_none());
+
+        let other_connection = TransactionTracker::new();
+        let _independent = other_connection.start(42).expect("different connection");
     }
 
     #[test]
-    fn completion_age_saturates_and_retention_boundary_is_inclusive() {
-        let now = Instant::now();
-        let tx = Transaction {
-            xid: 1,
-            status: TransactionStatus::Completed(now + RETENTION),
-        };
-        assert!(!tx.is_stale(now, RETENTION));
-        assert!(!tx.is_stale(now + RETENTION * 2, RETENTION));
-        assert!(tx.is_stale(now + RETENTION * 3, RETENTION));
+    fn trims_pre_wrap_completions_before_newly_wrapped_xids() {
+        let tracker = TransactionTracker::with_config(DEFAULT_RETENTION_PERIOD, 4);
+        let _active = tracker.start(u32::MAX - 2).expect("keep the call active");
+        for xid in [u32::MAX - 1, u32::MAX, 0, 1, 2] {
+            drop(tracker.start(xid).expect("start new call"));
+        }
+
+        for xid in [u32::MAX - 2, 0, 1, 2] {
+            assert!(tracker.start(xid).is_none(), "XID {xid} should be retained");
+        }
+        let _first = tracker
+            .start(u32::MAX - 1)
+            .expect("oldest completion trimmed");
+        let _second = tracker
+            .start(u32::MAX)
+            .expect("next oldest completion trimmed");
+    }
+
+    #[test]
+    fn accepts_expired_duplicate_without_an_intervening_completion() {
+        let retention = Duration::from_millis(1);
+        let tracker = TransactionTracker::with_config(retention, 8);
+        let xid = 42;
+        drop(tracker.start(xid).expect("start call"));
+        let completed_at = Instant::now()
+            .checked_sub(retention * 2)
+            .expect("earlier instant");
+        tracker
+            .state
+            .lock()
+            .expect("lock is poisoned")
+            .entries
+            .insert(xid, TransactionStatus::Completed(completed_at));
+
+        let _retransmission = tracker.start(xid).expect("expired XID can be reused");
+    }
+
+    #[test]
+    fn prunes_expired_prefix_in_completion_order() {
+        let retention = Duration::from_secs(1);
+        let tracker = TransactionTracker::with_config(retention, 8);
+        let mut state = tracker.state.lock().expect("lock is poisoned");
+        let earlier = Instant::now();
+        let later = earlier + retention * 2;
+        for (xid, at) in [(7, earlier), (2, later), (1, earlier)] {
+            state.entries.insert(xid, TransactionStatus::InProgress);
+            state.complete(xid, at);
+        }
+
+        tracker.prune_expired(&mut state, later);
+        assert!(!state.entries.contains_key(&7));
+        assert_eq!(state.completed_order, [2, 1]);
+        assert_eq!(state.completed_at(1), later);
+        tracker.prune_expired(&mut state, later + retention);
+        assert_eq!(state.completed_order, [2, 1]);
+        tracker.prune_expired(&mut state, later + retention * 2);
+        assert!(state.entries.is_empty());
+        assert!(state.completed_order.is_empty());
     }
 }

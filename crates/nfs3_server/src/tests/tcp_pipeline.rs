@@ -77,8 +77,8 @@ impl NfsReadFileSystem for BlockingGetattr {
 }
 
 #[tokio::test]
-async fn pipelines_32_rpcs_on_one_connection() -> anyhow::Result<()> {
-    const CALL_COUNT: u32 = 32;
+async fn pipelines_64_rpcs_on_one_connection() -> anyhow::Result<()> {
+    const CALL_COUNT: u32 = 64;
     const GENERATION: u64 = 1;
     const DEADLINE: Duration = Duration::from_secs(5);
 
@@ -120,7 +120,7 @@ async fn pipelines_32_rpcs_on_one_connection() -> anyhow::Result<()> {
         // No GETATTR can return until every request reaches the VFS.
         timeout(DEADLINE, all_entered.wait())
             .await
-            .context("32 GETATTR calls did not reach the VFS before replies were released")?;
+            .context("64 GETATTR calls did not reach the VFS before replies were released")?;
 
         let mut reader = RpcRecordReader::new(socket, None);
         let mut outstanding: BTreeSet<_> = (0..CALL_COUNT).collect();

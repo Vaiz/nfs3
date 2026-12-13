@@ -23,6 +23,8 @@ pub(crate) mod listener;
 pub use builder::Builder;
 
 // Shared budget for running RPC calls and completed replies waiting to be written.
+// Queued READ payloads use at most 64 * rtmax per connection (64 MiB at the default
+// 1 MiB rtmax), excluding reply metadata and the reply already with the writer.
 const REPLY_QUEUE_CAPACITY: usize = 64;
 
 /// A NFS Tcp Connection Handler

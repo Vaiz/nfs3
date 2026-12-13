@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use call::{DecodedCall, RpcCall, RpcCallOutcome};
 use messages::RpcRecordReader;
 use nfs3_types::rpc::{accept_stat_data, auth_flavor, auth_stat, auth_unix};
@@ -10,7 +8,6 @@ use tokio::sync::mpsc;
 use tracing::{error, info, trace, warn};
 
 use crate::context::RPCContext;
-use crate::transaction_tracker::TransactionError;
 use crate::vfs::NfsFileSystem;
 use crate::{mount_handlers, nfs_handlers, portmap_handlers};
 
@@ -62,31 +59,18 @@ where
         return message.into_auth_error(auth_stat::AUTH_TOOWEAK);
     }
 
-    let tx_context = context.clone();
-    let _transaction = match tx_context.transactions.start(xid, Instant::now()) {
-        Ok(lock) => lock,
-        Err(TransactionError::AlreadyExists) => {
-            info!(
-                xid,
-                client_addr = %context.client_addr,
-                prog,
-                vers = call.vers,
-                proc = call.proc,
-                "Retransmission detected"
-            );
-            return Ok(RpcCallOutcome::NoReply);
-        }
-        Err(TransactionError::TooManyRequests) => {
-            warn!(
-                xid,
-                client_addr = %context.client_addr,
-                prog,
-                vers = call.vers,
-                proc = call.proc,
-                "Too many requests"
-            );
-            return message.into_error_reply(accept_stat_data::SYSTEM_ERR);
-        }
+    // Keep the guard's owner alive with one Arc clone while the context moves into the handler.
+    let tracker_owner = context.clone();
+    let Some(_transaction) = tracker_owner.transactions.start(xid) else {
+        info!(
+            xid,
+            client_addr = %context.client_addr,
+            prog,
+            vers = call.vers,
+            proc = call.proc,
+            "Retransmission detected"
+        );
+        return Ok(RpcCallOutcome::NoReply);
     };
 
     match prog {
