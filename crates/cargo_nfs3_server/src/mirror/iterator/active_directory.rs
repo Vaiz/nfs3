@@ -2,8 +2,10 @@ use std::path::{Path, PathBuf};
 
 use nfs3_server::nfs3_types::nfs3::nfsstat3;
 use nfs3_server::vfs::{DirEntry, FileHandleU64, NextResult};
+use tracing::error;
 
 use super::{DirectoryCursor, Fs};
+use crate::mirror::symbols_cache::EntryName;
 use crate::string_ext::FromOsString;
 
 #[derive(Debug)]
@@ -35,9 +37,13 @@ impl<'a> ActiveDirectory<'a> {
             Ok(None) => return NextResult::Eof,
             Err(_) => return NextResult::Err(nfsstat3::NFS3ERR_IO),
         };
-        let handle = match self.fs.cache.lookup_by_id(self.dirid, &name, false) {
-            Ok(handle) => handle,
-            Err(e) => return NextResult::Err(e),
+        let Some(entry_name) = EntryName::new(&name) else {
+            error!(?name, directory = %self.path.display(), "invalid directory entry name");
+            return NextResult::Err(nfsstat3::NFS3ERR_IO);
+        };
+        let Some(handle) = self.fs.cache.get_or_insert(self.dirid, entry_name) else {
+            error!(dirid = self.dirid.as_u64(), "unknown directory handle");
+            return NextResult::Err(nfsstat3::NFS3ERR_BADHANDLE);
         };
         let entry = DirEntry {
             fileid: handle.as_u64(),

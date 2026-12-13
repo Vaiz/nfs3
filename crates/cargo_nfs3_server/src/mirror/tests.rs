@@ -18,6 +18,154 @@ async fn create_test_fs_with_files(files: &[&str]) -> (tempfile::TempDir, Fs, Fi
     (temp_dir, fs, root_handle)
 }
 
+#[tokio::test]
+async fn missing_lookup_does_not_populate_cache() {
+    let (_dir, fs, root) = create_test_fs_with_files(&[]).await;
+    let missing = filename3::from(b"missing".as_slice());
+    assert_eq!(
+        fs.lookup(&root, &missing).await,
+        Err(nfsstat3::NFS3ERR_NOENT)
+    );
+    assert!(fs.cache.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn creates_and_cold_looks_up_dangling_symlinks() {
+    let (dir, fs, root) = create_test_fs_with_files(&[]).await;
+    let link = filename3::from(b"link".as_slice());
+    let target = nfspath3::from(b"absent".as_slice());
+    let (id, _) = fs
+        .symlink(&root, &link, &target, &sattr3::default())
+        .await
+        .expect("create dangling symlink");
+    assert_eq!(fs.lookup(&root, &link).await, Ok(id));
+
+    let cold = Fs::new(dir.path());
+    let cold_id = cold
+        .lookup(&cold.root_dir(), &link)
+        .await
+        .expect("look up dangling symlink without cached handle");
+    assert_eq!(
+        cold.readlink(&cold_id)
+            .await
+            .expect("read dangling symlink")
+            .as_ref(),
+        target.as_ref()
+    );
+}
+
+#[tokio::test]
+async fn lookup_relative_names_requires_an_existing_directory() {
+    let (dir, fs, root) = create_test_fs_with_files(&["file"]).await;
+    let dot = filename3::from(b".".as_slice());
+    let dotdot = filename3::from(b"..".as_slice());
+    let child = filename3::from(b"child".as_slice());
+    let subdir = filename3::from(b"subdir".as_slice());
+    let (subdir_id, _) = fs
+        .mkdir(&root, &subdir, sattr3::default())
+        .await
+        .expect("create subdir");
+    assert_eq!(fs.lookup(&subdir_id, &dot).await, Ok(subdir_id));
+    assert_eq!(fs.lookup(&subdir_id, &dotdot).await, Ok(root));
+    assert_eq!(fs.lookup(&root, &dotdot).await, Ok(root));
+
+    let file = fs
+        .lookup(&root, &filename3::from(b"file".as_slice()))
+        .await
+        .expect("lookup file");
+    for name in [&dot, &dotdot, &child] {
+        assert_eq!(fs.lookup(&file, name).await, Err(nfsstat3::NFS3ERR_NOTDIR));
+    }
+
+    fs::remove_dir(dir.path().join("subdir"))
+        .await
+        .expect("remove subdir");
+    for name in [&dot, &child] {
+        assert_eq!(
+            fs.lookup(&subdir_id, name).await,
+            Err(nfsstat3::NFS3ERR_BADHANDLE)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lookup_dot_does_not_follow_directory_symlink() {
+    let (dir, fs, root) = create_test_fs_with_files(&[]).await;
+    fs::create_dir(dir.path().join("real"))
+        .await
+        .expect("create target directory");
+    fs::symlink("real", dir.path().join("link"))
+        .await
+        .expect("create directory symlink");
+    let id = fs
+        .lookup(&root, &filename3::from(b"link".as_slice()))
+        .await
+        .expect("lookup directory symlink");
+    assert_eq!(
+        fs.lookup(&id, &filename3::from(b".".as_slice())).await,
+        Err(nfsstat3::NFS3ERR_NOTDIR)
+    );
+}
+
+#[tokio::test]
+async fn rejects_path_escape_names_at_every_entry_point() {
+    let (_dir, fs, root) = create_test_fs_with_files(&["file"]).await;
+    let valid = filename3::from(b"file".as_slice());
+    let target = nfspath3::from(b"target".as_slice());
+    for bytes in [b"/tmp/x".as_slice(), b"a/b"] {
+        let invalid = filename3::from(bytes);
+        assert_eq!(
+            fs.lookup(&root, &invalid).await,
+            Err(nfsstat3::NFS3ERR_NOENT)
+        );
+        assert!(matches!(
+            fs.create(&root, &invalid, sattr3::default()).await,
+            Err(nfsstat3::NFS3ERR_INVAL)
+        ));
+        assert_eq!(
+            fs.create_exclusive(&root, &invalid, createverf3([0; 8]))
+                .await,
+            Err(nfsstat3::NFS3ERR_INVAL)
+        );
+        assert!(matches!(
+            fs.mkdir(&root, &invalid, sattr3::default()).await,
+            Err(nfsstat3::NFS3ERR_INVAL)
+        ));
+        assert!(matches!(
+            fs.symlink(&root, &invalid, &target, &sattr3::default())
+                .await,
+            Err(nfsstat3::NFS3ERR_INVAL)
+        ));
+        assert_eq!(
+            fs.remove(&root, &invalid).await,
+            Err(nfsstat3::NFS3ERR_INVAL)
+        );
+        assert_eq!(
+            fs.rename(&root, &valid, &root, &invalid).await,
+            Err(nfsstat3::NFS3ERR_INVAL)
+        );
+        assert_eq!(
+            fs.rename(&root, &invalid, &root, &valid).await,
+            Err(nfsstat3::NFS3ERR_INVAL)
+        );
+    }
+    assert!(fs.cache.is_empty());
+}
+
+#[tokio::test]
+async fn rename_of_uncached_paths_does_not_allocate_handles() {
+    let (dir, fs, root) = create_test_fs_with_files(&["from"]).await;
+    let from = filename3::from(b"from".as_slice());
+    let to = filename3::from(b"to".as_slice());
+    assert_eq!(fs.rename(&root, &from, &root, &to).await, Ok(()));
+    assert!(fs.cache.is_empty());
+    assert_eq!(fs.lookup(&root, &from).await, Err(nfsstat3::NFS3ERR_NOENT));
+    let id = fs.lookup(&root, &to).await.expect("look up destination");
+    assert_eq!(fs.path(id), Ok(dir.path().join("to")));
+}
+
 #[cfg(unix)]
 #[test]
 fn fifo_operations_leave_the_mirror_available() {
@@ -540,6 +688,7 @@ async fn read_after_remove_and_recreate() {
     fs::write(temp_dir.path().join("file"), b"new")
         .await
         .unwrap();
+    assert_eq!(fs.lookup(&root, &name).await, Ok(handle));
     assert_eq!(fs.read(&handle, 0, 64).await.unwrap().0, b"new"[..]);
 }
 
