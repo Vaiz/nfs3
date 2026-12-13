@@ -18,6 +18,7 @@ use unix as platform;
 use windows as platform;
 
 use self::platform::FileIdentity;
+pub(super) use self::platform::create_symlink_blocking;
 
 /// Reports whether the platform can identify both entries as the same inode.
 pub(super) fn same_inode(a: &Metadata, b: &Metadata) -> bool {

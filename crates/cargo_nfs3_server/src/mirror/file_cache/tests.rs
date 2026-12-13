@@ -1,9 +1,32 @@
+use std::ffi::OsStr;
 use std::io::ErrorKind;
 
 use bytes::Bytes;
 
 use super::*;
 use crate::mirror::open_file::{FileOpen, OpenedRead, WriteSync};
+use crate::mirror::path_check::PathCheckError;
+use crate::mirror::symbols_cache::{EntryName, ResolvedPath, SymbolsCache};
+
+fn resolve_child(root: &Path, name: &str) -> ResolvedPath {
+    let symbols = SymbolsCache::new(root.to_path_buf());
+    let root_path = symbols.resolve(SymbolsCache::ROOT_ID).unwrap();
+    let id = symbols.get_or_insert(&root_path, EntryName::new(OsStr::new(name)).unwrap());
+    symbols.resolve(id).unwrap()
+}
+
+fn resolve_root(root: &Path) -> ResolvedPath {
+    SymbolsCache::new(root.to_path_buf())
+        .resolve(SymbolsCache::ROOT_ID)
+        .unwrap()
+}
+
+fn unwrap_io(error: PathCheckError) -> io::Error {
+    match error {
+        PathCheckError::Io(error) => error,
+        other => panic!("expected PathCheckError::Io, got {other:?}"),
+    }
+}
 
 impl OccupiedEntry {
     pub(in crate::mirror) const fn file(&self) -> &OpenFile {
@@ -54,11 +77,11 @@ async fn cold_read_returns_data_and_caches_only_regular_descriptors() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file");
     std::fs::write(&path, b"data").unwrap();
-    let cache = FileCache::new();
+    let cache = FileCache::new(NamespaceLock::new());
     let id = FileHandleU64::new(2);
     let FileOpen::Opened(chunk) = miss(&cache, id)
         .await
-        .open_and_read(path, 1, 8)
+        .open_and_read(resolve_child(dir.path(), "file"), 1, 8)
         .await
         .unwrap()
     else {
@@ -69,11 +92,13 @@ async fn cold_read_returns_data_and_caches_only_regular_descriptors() {
     assert!(matches!(cache.lookup(id).await, Lookup::Hit(_)));
 
     let directory = FileHandleU64::new(3);
-    let error = miss(&cache, directory)
-        .await
-        .open_and_read(dir.path().to_path_buf(), 0, 1)
-        .await
-        .unwrap_err();
+    let error = unwrap_io(
+        miss(&cache, directory)
+            .await
+            .open_and_read(resolve_root(dir.path()), 0, 1)
+            .await
+            .unwrap_err(),
+    );
     assert_eq!(error.kind(), ErrorKind::IsADirectory);
     assert!(matches!(cache.lookup(directory).await, Lookup::Miss(_)));
 }
@@ -85,11 +110,11 @@ async fn cold_read_follows_symlinks_without_caching_them() {
     std::fs::write(dir.path().join("file"), b"data").unwrap();
     let path = dir.path().join("link");
     std::os::unix::fs::symlink("file", &path).unwrap();
-    let cache = FileCache::new();
+    let cache = FileCache::new(NamespaceLock::new());
     let id = FileHandleU64::new(2);
     let FileOpen::Opened(chunk) = miss(&cache, id)
         .await
-        .open_and_read(path, 0, 4)
+        .open_and_read(resolve_child(dir.path(), "link"), 0, 4)
         .await
         .unwrap()
     else {
@@ -103,7 +128,7 @@ async fn cold_read_follows_symlinks_without_caching_them() {
 async fn cold_write_to_a_path_with_recorded_failure_is_durable() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file");
-    let cache = FileCache::new();
+    let cache = FileCache::new(NamespaceLock::new());
     let id = FileHandleU64::new(2);
     let file = failed_file(path.clone()).await;
     cache.shared.retire(id, &file);
@@ -112,7 +137,7 @@ async fn cold_write_to_a_path_with_recorded_failure_is_durable() {
     let FileOpen::Opened(written) = miss(&cache, id)
         .await
         .open_and_write(
-            path.clone(),
+            resolve_child(dir.path(), "file"),
             0,
             Bytes::from_static(b"new"),
             WriteSync::Deferred,
@@ -133,7 +158,7 @@ async fn failed_cold_write_retires_the_published_descriptor() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file");
     std::fs::write(&path, b"data").unwrap();
-    let cache = FileCache::new();
+    let cache = FileCache::new(NamespaceLock::new());
     let id = FileHandleU64::new(2);
     let write = miss(&cache, id).await;
     let older = miss(&cache, id).await;
@@ -141,7 +166,7 @@ async fn failed_cold_write_retires_the_published_descriptor() {
     // The offset is -1 when passed to pwrite's signed off_t.
     let Err(error) = write
         .open_and_write(
-            path.clone(),
+            resolve_child(dir.path(), "file"),
             u64::MAX,
             Bytes::from_static(b"new"),
             WriteSync::Deferred,
@@ -150,7 +175,7 @@ async fn failed_cold_write_retires_the_published_descriptor() {
     else {
         panic!("expected the positional write to fail");
     };
-    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(unwrap_io(error).kind(), ErrorKind::InvalidInput);
     assert_eq!(std::fs::read(&path).unwrap(), b"data");
     assert!(matches!(cache.lookup(id).await, Lookup::Miss(_)));
     assert!(!cache.shared.has_sync_failed(id, &path));
@@ -163,17 +188,20 @@ async fn failed_cold_write_retires_the_published_descriptor() {
 async fn cold_commit_distinguishes_open_errors_from_recorded_sync_failures() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file");
-    let cache = FileCache::new();
+    let cache = FileCache::new(NamespaceLock::new());
     let id = FileHandleU64::new(2);
-    let missing = miss(&cache, id).await.open_and_sync(path.clone()).await;
-    assert_eq!(missing.unwrap_err().kind(), ErrorKind::NotFound);
+    let missing = miss(&cache, id)
+        .await
+        .open_and_sync(resolve_child(dir.path(), "file"))
+        .await;
+    assert_eq!(unwrap_io(missing.unwrap_err()).kind(), ErrorKind::NotFound);
     assert!(!cache.shared.has_sync_failed(id, &path));
 
     std::fs::write(&path, b"data").unwrap();
     assert!(matches!(
         miss(&cache, id)
             .await
-            .open_and_sync(path.clone())
+            .open_and_sync(resolve_child(dir.path(), "file"))
             .await
             .unwrap(),
         FileOpen::Opened(())
@@ -183,8 +211,14 @@ async fn cold_commit_distinguishes_open_errors_from_recorded_sync_failures() {
     drop(file);
     std::fs::remove_file(&path).unwrap();
 
-    let failed = miss(&cache, id).await.open_and_sync(path).await;
-    assert_eq!(failed.unwrap_err().to_string(), "writeback sync failed");
+    let failed = miss(&cache, id)
+        .await
+        .open_and_sync(resolve_child(dir.path(), "file"))
+        .await;
+    assert_eq!(
+        unwrap_io(failed.unwrap_err()).to_string(),
+        "writeback sync failed"
+    );
 }
 
 #[tokio::test]
@@ -192,7 +226,11 @@ async fn hits_reuse_the_file_and_capacity_evicts_the_least_recently_used() {
     let dir = tempfile::tempdir().unwrap();
     let file = open_test_file(dir.path().join("original")).await;
     let other = open_test_file(dir.path().join("replacement")).await;
-    let cache = FileCache::with_limits(DEFAULT_IDLE_TIMEOUT, NonZeroUsize::new(2).unwrap());
+    let cache = FileCache::with_limits(
+        DEFAULT_IDLE_TIMEOUT,
+        NonZeroUsize::new(2).unwrap(),
+        NamespaceLock::new(),
+    );
     let first = FileHandleU64::new(2);
     let second = FileHandleU64::new(3);
     let third = FileHandleU64::new(4);
@@ -230,7 +268,7 @@ async fn reaper_releases_unused_files_before_lookup_misses() {
     let path = dir.path().join("file");
     let file = open_test_file(path).await;
     let idle_timeout = Duration::from_millis(40);
-    let cache = FileCache::with_limits(idle_timeout, DEFAULT_MAX_CAPACITY);
+    let cache = FileCache::with_limits(idle_timeout, DEFAULT_MAX_CAPACITY, NamespaceLock::new());
     let idle = FileHandleU64::new(2);
     miss(&cache, idle).await.insert(&file);
     let inserted_at = cache.shared.state.lock().unwrap().entries[&idle].last_used;
@@ -252,7 +290,7 @@ async fn a_hit_refreshes_an_idle_entry_before_it_is_reaped() {
     let dir = tempfile::tempdir().unwrap();
     let file = open_test_file(dir.path().join("file")).await;
     let idle_timeout = Duration::from_secs(1);
-    let cache = FileCache::with_limits(idle_timeout, DEFAULT_MAX_CAPACITY);
+    let cache = FileCache::with_limits(idle_timeout, DEFAULT_MAX_CAPACITY, NamespaceLock::new());
     let id = FileHandleU64::new(2);
     miss(&cache, id).await.insert(&file);
     let previous_use = {
@@ -285,7 +323,7 @@ async fn retirement_rejects_older_insertion_slots() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file");
     let file = open_test_file(path).await;
-    let cache = FileCache::new();
+    let cache = FileCache::new(NamespaceLock::new());
     let id = FileHandleU64::new(2);
 
     let entry = miss(&cache, id).await;
@@ -303,11 +341,11 @@ async fn cancelled_replacement_still_orders_child_failure_after_bookkeeping() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("new");
     let child = path.join("child");
-    let cache = FileCache::new();
+    let cache = FileCache::new(NamespaceLock::new());
     let id = FileHandleU64::new(2);
     let (entered, started) = tokio::sync::oneshot::channel();
     let (release, wait) = tokio::sync::oneshot::channel();
-    let mut replacement = Box::pin(cache.with_replaced_path(path, |path| async move {
+    let mut replacement = Box::pin(cache.with_replaced_path(path, |path, _| async move {
         tokio::fs::create_dir(path).await.unwrap();
         entered.send(()).unwrap();
         wait.await.unwrap();
@@ -343,7 +381,7 @@ fn assert_pending<T>(future: std::pin::Pin<&mut impl Future<Output = T>>) {
 #[tokio::test]
 async fn invalidating_multiple_paths_evicts_descendants_but_not_siblings() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = FileCache::new();
+    let cache = FileCache::new(NamespaceLock::new());
     let mut files = Vec::new();
     for (id, name) in [
         (2, "dir/file"),
@@ -362,7 +400,7 @@ async fn invalidating_multiple_paths_evicts_descendants_but_not_siblings() {
     let path = dir.path().join("dir");
     let other = dir.path().join("other");
     cache
-        .with_renamed_paths(path, other, |_, _| async move {
+        .with_renamed_paths(path, other, |_, _, _| async move {
             assert_eq!(files[0].strong_count(), 1);
             assert_eq!(files[1].strong_count(), 1);
             assert_eq!(files[3].strong_count(), 1);
@@ -381,7 +419,7 @@ async fn stale_read_entries_cannot_evict_or_downgrade_a_writable_replacement() {
     let FileOpen::Opened(writable) = OpenFile::open_write_blocking(path).unwrap() else {
         panic!("expected a writable descriptor");
     };
-    let cache = FileCache::new();
+    let cache = FileCache::new(NamespaceLock::new());
     let id = FileHandleU64::new(2);
     let racing_read = miss(&cache, id).await;
     let stale = miss(&cache, id).await.insert(&read_only).unwrap();
@@ -438,7 +476,11 @@ async fn every_descriptor_removal_preserves_its_sync_failure() {
     let other = open_test_file(dir.path().join("other")).await;
     let id = FileHandleU64::new(2);
     for removal in ["uncached", "retire", "reopen", "lru", "idle"] {
-        let cache = FileCache::with_limits(DEFAULT_IDLE_TIMEOUT, NonZeroUsize::MIN);
+        let cache = FileCache::with_limits(
+            DEFAULT_IDLE_TIMEOUT,
+            NonZeroUsize::MIN,
+            NamespaceLock::new(),
+        );
         if removal == "uncached" {
             cache.shared.retire(id, &failed);
         } else {
@@ -491,11 +533,11 @@ async fn only_successful_path_invalidation_clears_failures() {
     let sibling = failed_file(dir.path().join("sibling")).await;
     let id = FileHandleU64::new(2);
     let sibling_id = FileHandleU64::new(4);
-    let cache = FileCache::new();
+    let cache = FileCache::new(NamespaceLock::new());
     cache.shared.retire(sibling_id, &sibling);
     miss(&cache, id).await.insert(&file).unwrap();
     let result = cache
-        .with_replaced_path(below.clone(), |_| {
+        .with_replaced_path(below.clone(), |_, _| {
             std::future::ready(Err::<(), _>("failed mutation"))
         })
         .await;
@@ -504,7 +546,7 @@ async fn only_successful_path_invalidation_clears_failures() {
     assert!(cache.shared.has_sync_failed(id, file.path()));
 
     cache
-        .with_replaced_path(below, |_| std::future::ready(Ok::<_, ()>(())))
+        .with_replaced_path(below, |_, _| std::future::ready(Ok::<_, ()>(())))
         .await
         .unwrap();
     assert!(!cache.shared.has_sync_failed(id, file.path()));
@@ -530,7 +572,7 @@ async fn rename_relocates_source_failures() {
         };
         let source = failed_file(file_path(&from)).await;
         let dest_path = file_path(&to);
-        let cache = FileCache::new();
+        let cache = FileCache::new(NamespaceLock::new());
         let source_id = FileHandleU64::new(2);
         let dest_id = FileHandleU64::new(3);
         cache.shared.retire(source_id, &source);
@@ -540,7 +582,7 @@ async fn rename_relocates_source_failures() {
             (&from, &to, source.path(), dest_path.as_path()),
         ] {
             cache
-                .with_renamed_paths(from.clone(), to.clone(), |_, _| {
+                .with_renamed_paths(from.clone(), to.clone(), |_, _, _| {
                     std::future::ready(Ok::<_, ()>(RenameOutcome::Renamed))
                 })
                 .await
@@ -549,7 +591,7 @@ async fn rename_relocates_source_failures() {
             assert!(cache.shared.has_sync_failed(dest_id, moved));
         }
         cache
-            .with_replaced_path(to, |_| std::future::ready(Ok::<_, ()>(())))
+            .with_replaced_path(to, |_, _| std::future::ready(Ok::<_, ()>(())))
             .await
             .unwrap();
         assert!(!cache.shared.has_sync_failed(dest_id, &dest_path));

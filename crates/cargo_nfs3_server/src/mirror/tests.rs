@@ -32,6 +32,22 @@ async fn missing_lookup_does_not_populate_cache() {
     assert!(fs.cache.is_empty());
 }
 
+#[tokio::test]
+async fn readlink_distinguishes_non_symlinks_from_missing_entries() {
+    let (dir, mirror, root) = create_test_fs_with_files(&["file"]).await;
+    let file = filename3::from(b"file".as_slice());
+    let id = mirror.lookup(&root, &file).await.unwrap();
+    assert_eq!(
+        mirror.readlink(&id).await.err(),
+        Some(nfsstat3::NFS3ERR_INVAL)
+    );
+    fs::remove_file(dir.path().join("file")).await.unwrap();
+    assert_eq!(
+        mirror.readlink(&id).await.err(),
+        Some(nfsstat3::NFS3ERR_NOENT)
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn creates_and_cold_looks_up_dangling_symlinks() {
@@ -115,6 +131,350 @@ async fn lookup_does_not_follow_directory_symlink_as_parent() {
             Err(nfsstat3::NFS3ERR_NOTDIR)
         );
     }
+}
+
+#[cfg(unix)]
+async fn assert_mutations_reject_non_directory(
+    fs: &Fs,
+    root: FileHandleU64,
+    dir: FileHandleU64,
+    status: nfsstat3,
+) {
+    let child = filename3::from(b"child".as_slice());
+    let other = filename3::from(b"other".as_slice());
+    let target = nfspath3::from(b"target".as_slice());
+    let attr = sattr3::default();
+    let expected = Some(status);
+
+    assert_eq!(fs.create(&dir, &child, attr.clone()).await.err(), expected);
+    assert_eq!(
+        fs.create_exclusive(&dir, &child, createverf3::default())
+            .await
+            .err(),
+        expected
+    );
+    assert_eq!(fs.mkdir(&dir, &child, attr.clone()).await.err(), expected);
+    assert_eq!(fs.remove(&dir, &child).await.err(), expected);
+    assert_eq!(fs.rename(&dir, &child, &root, &other).await.err(), expected);
+    assert_eq!(fs.rename(&root, &other, &dir, &child).await.err(), expected);
+    assert_eq!(fs.rename(&dir, &child, &dir, &child).await.err(), expected);
+    assert_eq!(
+        fs.symlink(&dir, &child, &target, &attr).await.err(),
+        expected
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mutations_reject_symlink_directory_handles() {
+    let (dir, mirror, root) = create_test_fs_with_files(&["other"]).await;
+    let target = dir.path().join("target");
+    fs::create_dir(&target).await.unwrap();
+    fs::symlink("target", dir.path().join("link"))
+        .await
+        .unwrap();
+    let link = filename3::from(b"link".as_slice());
+    let link_id = mirror.lookup(&root, &link).await.unwrap();
+
+    assert_mutations_reject_non_directory(&mirror, root, link_id, nfsstat3::NFS3ERR_NOTDIR).await;
+
+    assert!(
+        fs::read_dir(target)
+            .await
+            .unwrap()
+            .next_entry()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        fs::read(dir.path().join("other")).await.unwrap(),
+        b"content"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nested_parent_checks_reject_symlinks_and_discard_parked_cursors() {
+    let (dir, mirror, root) = create_test_fs_with_files(&["other"]).await;
+    let parent = dir.path().join("top/real");
+    let subdir = parent.join("sub");
+    fs::create_dir_all(&subdir).await.unwrap();
+    fs::write(subdir.join("file"), b"content").await.unwrap();
+    fs::write(subdir.join("second"), b"").await.unwrap();
+    let top = filename3::from(b"top".as_slice());
+    let real = filename3::from(b"real".as_slice());
+    let sub = filename3::from(b"sub".as_slice());
+    let file = filename3::from(b"file".as_slice());
+    let top_id = mirror.lookup(&root, &top).await.unwrap();
+    let real_id = mirror.lookup(&top_id, &real).await.unwrap();
+    let sub_id = mirror.lookup(&real_id, &sub).await.unwrap();
+    let file_id = mirror.lookup(&sub_id, &file).await.unwrap();
+    let cookie = park_readdir_page(&mirror, sub_id).await;
+    let mut plus = mirror.readdirplus(&sub_id, 0).await.unwrap();
+    let NextResult::Ok(entry) = plus.next().await else {
+        panic!("expected first READDIRPLUS entry");
+    };
+    let plus_cookie = entry.cookie;
+    drop(plus);
+    let mut active = mirror.readdir(&sub_id, 0).await.unwrap();
+    let NextResult::Ok(entry) = active.next().await else {
+        panic!("expected first active READDIR entry");
+    };
+    let active_cookie = entry.cookie;
+
+    let outside = tempdir().unwrap();
+    let outside_sub = outside.path().join("sub");
+    let outside_file = outside_sub.join("file");
+    fs::create_dir_all(&outside_sub).await.unwrap();
+    fs::write(&outside_file, b"outside-secret").await.unwrap();
+    fs::write(outside_sub.join("second"), b"").await.unwrap();
+    let outside_before = fs::metadata(&outside_file).await.unwrap();
+
+    let saved = filename3::from(b"saved".as_slice());
+    let target = nfspath3::from(outside.path().as_os_str().as_encoded_bytes());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        mirror
+            .rename(&top_id, &real, &top_id, &saved)
+            .await
+            .unwrap();
+        mirror
+            .symlink(&top_id, &real, &target, &sattr3::default())
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("an idle iterator must not block namespace mutations");
+
+    assert!(matches!(
+        active.next().await,
+        NextResult::Err(nfsstat3::NFS3ERR_STALE)
+    ));
+    drop(active);
+    let stale = Some(nfsstat3::NFS3ERR_STALE);
+    assert_mutations_reject_non_directory(&mirror, root, sub_id, nfsstat3::NFS3ERR_STALE).await;
+    let missing = filename3::from(b"uncached".as_slice());
+    let dot = filename3::from(b".".as_slice());
+    for name in [&dot, &missing] {
+        assert_eq!(mirror.lookup(&sub_id, name).await.err(), stale);
+    }
+    assert_eq!(mirror.lookup(&sub_id, &file).await, Ok(file_id));
+    for cookie in [0, cookie] {
+        assert_eq!(mirror.readdir(&sub_id, cookie).await.err(), stale);
+    }
+    for cookie in [0, plus_cookie] {
+        assert_eq!(mirror.readdirplus(&sub_id, cookie).await.err(), stale);
+    }
+
+    assert_file_operations_reject_stale_handle(&mirror, file_id).await;
+    assert_outside_tree_unchanged(&outside_sub, &outside_file, &outside_before).await;
+    assert_eq!(
+        fs::read(dir.path().join("top/saved/sub/file"))
+            .await
+            .unwrap(),
+        b"content"
+    );
+
+    mirror.remove(&top_id, &real).await.unwrap();
+    mirror
+        .rename(&top_id, &saved, &top_id, &real)
+        .await
+        .unwrap();
+    let bad_cookie = Some(nfsstat3::NFS3ERR_BAD_COOKIE);
+    assert_eq!(mirror.readdir(&sub_id, cookie).await.err(), bad_cookie);
+    assert_eq!(
+        mirror.readdir(&sub_id, active_cookie).await.err(),
+        bad_cookie
+    );
+    assert_eq!(
+        mirror.readdirplus(&sub_id, plus_cookie).await.err(),
+        bad_cookie
+    );
+}
+
+#[cfg(unix)]
+async fn assert_outside_tree_unchanged(
+    outside_sub: &std::path::Path,
+    outside_file: &std::path::Path,
+    before: &std::fs::Metadata,
+) {
+    let mut entries = Vec::new();
+    let mut read_dir = fs::read_dir(outside_sub).await.unwrap();
+    while let Some(entry) = read_dir.next_entry().await.unwrap() {
+        entries.push(entry.file_name());
+    }
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec![
+            std::ffi::OsString::from("file"),
+            std::ffi::OsString::from("second"),
+        ]
+    );
+    let after = fs::metadata(outside_file).await.unwrap();
+    assert_eq!(fs::read(outside_file).await.unwrap(), b"outside-secret");
+    assert_eq!(after.permissions(), before.permissions());
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+}
+
+#[cfg(unix)]
+async fn assert_file_operations_reject_stale_handle(mirror: &Fs, file_id: FileHandleU64) {
+    let stale = Some(nfsstat3::NFS3ERR_STALE);
+    assert_eq!(mirror.getattr(&file_id).await.err(), stale);
+    assert_eq!(
+        mirror
+            .setattr(
+                &file_id,
+                sattr3 {
+                    mode: set_mode3::Some(0o600),
+                    size: set_size3::Some(0),
+                    ..sattr3::default()
+                },
+            )
+            .await
+            .err(),
+        stale
+    );
+    assert_eq!(mirror.readlink(&file_id).await.err(), stale);
+    assert_eq!(mirror.read(&file_id, 0, 7).await.err(), stale);
+    assert_eq!(
+        mirror
+            .write(
+                &file_id,
+                0,
+                Bytes::from_static(b"changed"),
+                stable_how::UNSTABLE,
+            )
+            .await
+            .err(),
+        stale
+    );
+    assert_eq!(mirror.commit(&file_id, 0, 0).await.err(), stale);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_attributes_never_apply_to_the_target() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use nfs3_server::nfs3_types::nfs3::ftype3;
+
+    let (dir, mirror, root) = create_test_fs_with_files(&["target"]).await;
+    let target_path = dir.path().join("target");
+    fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o644))
+        .await
+        .unwrap();
+    let before = fs::metadata(&target_path).await.unwrap();
+    let link = filename3::from(b"link".as_slice());
+    let target = nfspath3::from(b"target".as_slice());
+    let mode = sattr3 {
+        mode: set_mode3::Some(0o600),
+        ..sattr3::default()
+    };
+    let (id, meta) = mirror.symlink(&root, &link, &target, &mode).await.unwrap();
+    assert_eq!(meta.type_, ftype3::NF3LNK);
+    assert_eq!(
+        fs::metadata(&target_path)
+            .await
+            .unwrap()
+            .permissions()
+            .mode(),
+        before.permissions().mode()
+    );
+
+    let size = sattr3 {
+        size: set_size3::Some(0),
+        ..sattr3::default()
+    };
+    assert_eq!(
+        mirror.setattr(&id, size).await.err(),
+        Some(nfsstat3::NFS3ERR_INVAL)
+    );
+    let mtime = sattr3 {
+        mtime: set_mtime::SET_TO_CLIENT_TIME(nfs3_server::nfs3_types::nfs3::nfstime3 {
+            seconds: 1,
+            nseconds: 0,
+        }),
+        ..sattr3::default()
+    };
+    for attr in [mode, mtime] {
+        assert_eq!(
+            mirror.setattr(&id, attr).await.err(),
+            Some(nfsstat3::NFS3ERR_NOTSUPP)
+        );
+    }
+    let meta = mirror.setattr(&id, sattr3::default()).await.unwrap();
+    assert_eq!(meta.type_, ftype3::NF3LNK);
+    let after = fs::metadata(&target_path).await.unwrap();
+    assert_eq!(after.permissions().mode(), before.permissions().mode());
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+    assert_eq!(fs::read(target_path).await.unwrap(), b"content");
+}
+
+async fn park_readdir_page(fs: &Fs, dir: FileHandleU64) -> u64 {
+    let mut entries = fs.readdir(&dir, 0).await.unwrap();
+    let NextResult::Ok(entry) = entries.next().await else {
+        panic!("expected first READDIR entry");
+    };
+    entry.cookie
+}
+
+#[tokio::test]
+async fn a_parked_directory_cursor_does_not_block_mutation() {
+    let (_dir, mirror, root) = create_test_fs_with_files(&["first", "second"]).await;
+    let cookie = park_readdir_page(&mirror, root).await;
+    let directory = filename3::from(b"new".as_slice());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        mirror.mkdir(&root, &directory, sattr3::default()),
+    )
+    .await
+    .expect("parked cursor blocked a mutation")
+    .expect("create directory between pages");
+    let mut resumed = mirror.readdir(&root, cookie).await.expect("resume cursor");
+    assert!(matches!(resumed.next().await, NextResult::Ok(_)));
+}
+
+#[tokio::test]
+async fn live_iterator_does_not_block_getattr_behind_a_queued_mutation() {
+    let (_dir, mirror, root) = create_test_fs_with_files(&["first", "second"]).await;
+    let mut entries = mirror.readdir(&root, 0).await.unwrap();
+    assert!(matches!(entries.next().await, NextResult::Ok(_)));
+    let dir = filename3::from(b"new".as_slice());
+    let blocker = mirror.namespace_lock.read().await;
+    let mut mutation = std::pin::pin!(mirror.mkdir(&root, &dir, sattr3::default()));
+    assert_pending(mutation.as_mut());
+    drop(blocker);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::try_join!(mutation, mirror.getattr(&root)).unwrap();
+    })
+    .await
+    .expect("live iterator blocked the queued mutation and getattr");
+    assert!(matches!(entries.next().await, NextResult::Ok(_)));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn relative_lookup_accepts_a_late_export_symlink_until_its_directory_disappears() {
+    let temp = tempdir().unwrap();
+    let export = temp.path().join("export");
+    let link = temp.path().join("link");
+    let mirror = Fs::new(&link);
+    let root = mirror.root_dir();
+    fs::create_dir(&export).await.unwrap();
+    fs::symlink("export", &link).await.unwrap();
+
+    let dot = filename3::from(b".".as_slice());
+    assert_eq!(mirror.lookup(&root, &dot).await, Ok(root));
+    let mut entries = mirror.readdir(&root, 0).await.unwrap();
+    assert!(matches!(entries.next().await, NextResult::Eof));
+    drop(entries);
+    fs::remove_dir(export).await.unwrap();
+    assert_eq!(
+        mirror.lookup(&root, &dot).await,
+        Err(nfsstat3::NFS3ERR_BADHANDLE)
+    );
 }
 
 #[cfg(unix)]
@@ -245,8 +605,8 @@ async fn rename_of_uncached_paths_does_not_allocate_handles() {
     assert_eq!(fs.lookup(&root, &from).await, Err(nfsstat3::NFS3ERR_NOENT));
     let id = fs.lookup(&root, &to).await.expect("look up destination");
     assert_eq!(
-        fs.path(id),
-        Ok(fs.path(root).expect("root path").join("to"))
+        fs.resolve(id).map(ResolvedPath::into_path),
+        Ok(fs.resolve(root).expect("root path").path().join("to"))
     );
 }
 
@@ -521,7 +881,7 @@ async fn rename_waits_for_sync_failure_even_if_the_request_is_cancelled() {
 async fn chained_renames_move_failures_in_order_even_if_the_first_is_cancelled() {
     for cancel in [false, true] {
         let (_dir, fs, root) = create_test_fs_with_files(&["a"]).await;
-        let root_path = fs.path(root).expect("root path");
+        let root_path = fs.resolve(root).expect("root path").into_path();
         let a = b"a".as_slice().into();
         let b = b"b".as_slice().into();
         let c = b"c".as_slice().into();
@@ -532,7 +892,7 @@ async fn chained_renames_move_failures_in_order_even_if_the_first_is_cancelled()
         let mut first = Box::pin(fs.file_cache.with_renamed_paths(
             root_path.join("a"),
             root_path.join("b"),
-            |from, to| async move {
+            |from, to, _| async move {
                 tokio::fs::rename(from, to).await?;
                 entered.send(()).unwrap();
                 wait.await.unwrap();

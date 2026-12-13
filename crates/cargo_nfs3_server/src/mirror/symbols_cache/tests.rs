@@ -94,11 +94,44 @@ fn resolves_nested_hits_and_relative_handles() {
         ),
         (root.id(), LookupName::ParentDir, root.id(), root_path),
     ] {
-        let Some(HandleLookup::Relative { dir_path, target }) = cache.lookup(id, name) else {
+        let Some(HandleLookup::Relative { dir, target }) = cache.lookup(id, name) else {
             panic!("expected a relative lookup");
         };
         assert_eq!(target, expected);
-        assert_eq!(dir_path, path);
+        assert_eq!(dir.path(), path);
+    }
+}
+
+#[test]
+fn ancestor_paths_exclude_root_and_leaf_at_every_depth() {
+    let root = PathBuf::from("trusted").join("export");
+    let cache = SymbolsCache::new(root.clone());
+    let mut resolved = cache.resolve(SymbolsCache::ROOT_ID).unwrap();
+    assert_eq!(
+        resolved.ancestors_below_root().collect::<Vec<_>>(),
+        Vec::<&Path>::new()
+    );
+    let mut path = root;
+    let mut expected = Vec::new();
+    for component in ["first", "second", "third"] {
+        let name = EntryName::new(OsStr::new(component)).unwrap();
+        let Some(HandleLookup::Miss { candidate, slot }) =
+            cache.lookup(resolved.id(), LookupName::Normal(name))
+        else {
+            panic!("expected an unregistered component");
+        };
+        path.push(component);
+        assert_eq!(candidate.path(), path);
+        assert_eq!(
+            candidate.ancestors_below_root().collect::<Vec<_>>(),
+            expected
+        );
+        resolved = cache.resolve(slot.insert()).unwrap();
+        assert_eq!(
+            resolved.ancestors_below_root().collect::<Vec<_>>(),
+            expected
+        );
+        expected.push(path.clone());
     }
 }
 
@@ -107,13 +140,19 @@ fn concurrent_registration_deduplicates_handles_and_symbols() {
     let cache = SymbolsCache::new(PathBuf::from("export"));
     let root = cache.resolve(SymbolsCache::ROOT_ID).expect("known root");
     let name = EntryName::new(OsStr::new("child")).expect("valid component");
-    let Some(HandleLookup::Miss(first)) = cache.lookup(root.id(), LookupName::Normal(name)) else {
+    let Some(HandleLookup::Miss {
+        candidate,
+        slot: first,
+    }) = cache.lookup(root.id(), LookupName::Normal(name))
+    else {
         panic!("expected a miss");
     };
-    let Some(HandleLookup::Miss(second)) = cache.lookup(root.id(), LookupName::Normal(name)) else {
+    let Some(HandleLookup::Miss { slot: second, .. }) =
+        cache.lookup(root.id(), LookupName::Normal(name))
+    else {
         panic!("expected another miss without inserting");
     };
-    assert_eq!(first.path(), Path::new("export").join("child"));
+    assert_eq!(candidate.path(), Path::new("export").join("child"));
 
     let start = Barrier::new(3);
     thread::scope(|scope| {

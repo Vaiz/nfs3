@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 pub(super) use entry::{HitRead, HitWrite, Lookup, OccupiedEntry, VacantEntry};
 use nfs3_server::vfs::FileHandleU64;
-use tokio::sync::RwLock;
 
+use super::namespace_lock::{NamespaceLock, NamespaceWriteProof};
 use super::open_file::OpenFile;
 
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -184,8 +184,7 @@ impl CacheState {
 #[derive(Debug)]
 pub(super) struct FileCache {
     shared: Arc<Shared>,
-    // The async gate always precedes the state mutex.
-    mutations: Arc<RwLock<()>>,
+    namespace_lock: NamespaceLock,
 }
 
 impl FileCache {
@@ -194,28 +193,28 @@ impl FileCache {
     /// # Panics
     ///
     /// Panics outside a Tokio runtime because the cache spawns an expiry task.
-    pub(super) fn new() -> Self {
-        Self::with_limits(DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_CAPACITY)
+    pub(super) fn new(namespace_lock: NamespaceLock) -> Self {
+        Self::with_limits(DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_CAPACITY, namespace_lock)
     }
 
-    fn with_limits(idle_timeout: Duration, max_capacity: NonZeroUsize) -> Self {
+    fn with_limits(
+        idle_timeout: Duration,
+        max_capacity: NonZeroUsize,
+        namespace_lock: NamespaceLock,
+    ) -> Self {
         let shared = Arc::new(Shared {
             idle_timeout,
             max_capacity,
             state: Mutex::new(CacheState::default()),
         });
         let weak = Arc::downgrade(&shared);
-        let mutations = Arc::new(RwLock::new(()));
-        let weak_mutations = Arc::downgrade(&mutations);
+        let reaper_lock = namespace_lock.clone();
         let interval = (idle_timeout / 2).max(Duration::from_millis(1));
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(interval).await;
                 let Some(shared) = weak.upgrade() else { break };
-                let Some(mutations) = weak_mutations.upgrade() else {
-                    break;
-                };
-                let _guard = mutations.read().await;
+                let _guard = reaper_lock.read().await;
                 let expired = {
                     let mut state = shared.state.lock().expect("lock is poisoned");
                     let now = Instant::now();
@@ -224,7 +223,10 @@ impl FileCache {
                 drop(expired);
             }
         });
-        Self { shared, mutations }
+        Self {
+            shared,
+            namespace_lock,
+        }
     }
 
     /// Returns a cached descriptor and refreshes its last use, or returns a slot.
@@ -244,7 +246,7 @@ impl FileCache {
         handle: FileHandleU64,
         accepts: impl FnOnce(&OpenFile) -> bool,
     ) -> Lookup {
-        let guard = Arc::clone(&self.mutations).read_owned().await;
+        let guard = self.namespace_lock.read().await;
         let mut state = self.shared.state.lock().expect("lock is poisoned");
         let shared = Arc::clone(&self.shared);
         if let Some(entry) = state.entries.get_mut(&handle)
@@ -272,14 +274,15 @@ impl FileCache {
     pub(super) async fn with_invalidated_path<T, E, Fut>(
         &self,
         path: PathBuf,
-        op: impl FnOnce(PathBuf) -> Fut + Send + 'static,
+        op: impl FnOnce(PathBuf, NamespaceWriteProof) -> Fut + Send + 'static,
     ) -> Result<T, E>
     where
         T: Send + 'static,
         E: Send + 'static,
         Fut: Future<Output = Result<T, E>> + Send,
     {
-        self.mutate([path], |[path]| op(path), |_, _, _| {}).await
+        self.mutate([path], |[path], proof| op(path, proof), |_, _, _| {})
+            .await
     }
 
     /// Invalidates descriptors around a path replacement or removal.
@@ -287,7 +290,7 @@ impl FileCache {
     pub(super) async fn with_replaced_path<T, E, Fut>(
         &self,
         path: PathBuf,
-        op: impl FnOnce(PathBuf) -> Fut + Send + 'static,
+        op: impl FnOnce(PathBuf, NamespaceWriteProof) -> Fut + Send + 'static,
     ) -> Result<T, E>
     where
         T: Send + 'static,
@@ -296,7 +299,7 @@ impl FileCache {
     {
         self.mutate(
             [path],
-            |[path]| op(path),
+            |[path], proof| op(path, proof),
             |failures, [path], _| failures.clear(path),
         )
         .await
@@ -308,7 +311,7 @@ impl FileCache {
         &self,
         from: PathBuf,
         to: PathBuf,
-        op: impl FnOnce(PathBuf, PathBuf) -> Fut + Send + 'static,
+        op: impl FnOnce(PathBuf, PathBuf, NamespaceWriteProof) -> Fut + Send + 'static,
     ) -> Result<(), E>
     where
         E: Send + 'static,
@@ -316,7 +319,7 @@ impl FileCache {
     {
         self.mutate(
             [from, to],
-            |[from, to]| op(from, to),
+            |[from, to], proof| op(from, to, proof),
             |failures, [from, to], outcome| {
                 if *outcome == RenameOutcome::Renamed && from != to {
                     failures.clear(to);
@@ -331,7 +334,7 @@ impl FileCache {
     async fn mutate<const N: usize, T, E, Fut>(
         &self,
         paths: [PathBuf; N],
-        op: impl FnOnce([PathBuf; N]) -> Fut + Send + 'static,
+        op: impl FnOnce([PathBuf; N], NamespaceWriteProof) -> Fut + Send + 'static,
         on_success: impl FnOnce(&mut FailedSyncs, &[PathBuf; N], &T) + Send + 'static,
     ) -> Result<T, E>
     where
@@ -339,22 +342,22 @@ impl FileCache {
         E: Send + 'static,
         Fut: Future<Output = Result<T, E>> + Send,
     {
-        let guard = Arc::clone(&self.mutations).write_owned().await;
+        let guard = self.namespace_lock.write().await;
         let shared = Arc::clone(&self.shared);
         // Keep the gate through bookkeeping even if the request is cancelled.
         tokio::spawn(async move {
-            let _guard = guard;
             let removed = shared
                 .state
                 .lock()
                 .expect("lock is poisoned")
                 .remove_paths(&paths);
             drop(removed);
-            let result = op(paths.clone()).await;
+            let result = op(paths.clone(), guard.proof()).await;
             if let Ok(value) = &result {
                 let mut state = shared.state.lock().expect("lock is poisoned");
                 on_success(&mut state.failed_syncs, &paths, value);
             }
+            drop(guard);
             result
         })
         .await

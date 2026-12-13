@@ -1,15 +1,16 @@
 use std::fs::Metadata;
 use std::io;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use nfs3_server::vfs::FileHandleU64;
-use tokio::sync::OwnedRwLockReadGuard;
 
+use super::super::namespace_lock::NamespaceReadGuard;
 use super::super::open_file::{
     FileOpen, OpenFile, PendingSync, ReadChunk, ReadOutcome, WriteOutcome, WriteSync,
 };
+use super::super::path_check::{PathCheckError, verify_parent_dir_blocking};
+use super::super::symbols_cache::ResolvedPath;
 use super::{PublishOutcome, Shared};
 
 /// A completed cached read or a slot to reopen a stale descriptor.
@@ -45,7 +46,7 @@ pub(in crate::mirror) struct OccupiedEntry {
     pub(super) shared: Arc<Shared>,
     pub(super) handle: FileHandleU64,
     pub(super) sync_failed: bool,
-    pub(super) guard: OwnedRwLockReadGuard<()>,
+    pub(super) guard: NamespaceReadGuard,
 }
 
 impl OccupiedEntry {
@@ -146,7 +147,7 @@ struct PendingGatedSync {
     // The pending sync owns the descriptor and must drop before the gate on Windows.
     sync: PendingSync,
     shared: Arc<Shared>,
-    guard: OwnedRwLockReadGuard<()>,
+    guard: NamespaceReadGuard,
 }
 
 /// Single-use insertion slot for a handle at the generation observed on a miss.
@@ -156,17 +157,17 @@ pub(in crate::mirror) struct VacantEntry {
     pub(super) shared: Arc<Shared>,
     pub(super) handle: FileHandleU64,
     pub(super) generation: u64,
-    pub(super) guard: OwnedRwLockReadGuard<()>,
+    pub(super) guard: NamespaceReadGuard,
 }
 
 impl VacantEntry {
-    /// Opens and reads the file, caching its descriptor only after a successful read.
+    /// Verifies ancestors, opens and reads the file, caching its descriptor only after success.
     pub(in crate::mirror) async fn open_and_read(
         self,
-        path: PathBuf,
+        resolved: ResolvedPath,
         offset: u64,
         count: u32,
-    ) -> io::Result<FileOpen<ReadChunk>> {
+    ) -> Result<FileOpen<ReadChunk>, PathCheckError> {
         tokio::task::spawn_blocking(move || {
             let entry = self;
             // Bind the gate first so opened descriptors drop before it, even on unwind.
@@ -176,7 +177,9 @@ impl VacantEntry {
                 handle,
                 generation,
             } = entry;
-            let FileOpen::Opened(opened) = OpenFile::open_and_read_blocking(path, offset, count)?
+            verify_parent_dir_blocking(resolved.ancestors_below_root())?;
+            let FileOpen::Opened(opened) =
+                OpenFile::open_and_read_blocking(resolved.into_path(), offset, count)?
             else {
                 return Ok(FileOpen::NotRegularFile);
             };
@@ -187,14 +190,15 @@ impl VacantEntry {
         .expect("open and read task panicked")
     }
 
-    /// Publishes the descriptor before writing; uncached or failed paths sync immediately.
+    /// Verifies ancestors and publishes the descriptor before writing; uncached or failed paths
+    /// sync immediately.
     pub(in crate::mirror) async fn open_and_write(
         self,
-        path: PathBuf,
+        resolved: ResolvedPath,
         offset: u64,
         data: Bytes,
         requested: WriteSync,
-    ) -> io::Result<FileOpen<WrittenFile>> {
+    ) -> Result<FileOpen<WrittenFile>, PathCheckError> {
         tokio::task::spawn_blocking(move || {
             let entry = self;
             // Keep the gate alive until the opened descriptor has dropped.
@@ -204,7 +208,9 @@ impl VacantEntry {
                 handle,
                 generation,
             } = entry;
-            let FileOpen::Opened(file) = OpenFile::open_write_blocking(path)? else {
+            verify_parent_dir_blocking(resolved.ancestors_below_root())?;
+            let FileOpen::Opened(file) = OpenFile::open_write_blocking(resolved.into_path())?
+            else {
                 return Ok(FileOpen::NotRegularFile);
             };
             let sync = match shared.publish(handle, generation, &file) {
@@ -215,7 +221,7 @@ impl VacantEntry {
                 Ok(metadata) => Ok(FileOpen::Opened(WrittenFile { metadata, sync })),
                 Err(error) => {
                     shared.retire(handle, &file);
-                    Err(error)
+                    Err(error.into())
                 }
             }
         })
@@ -223,10 +229,13 @@ impl VacantEntry {
         .expect("open and write task panicked")
     }
 
-    /// Flushes a freshly opened descriptor without caching it.
-    pub(in crate::mirror) async fn open_and_sync(self, path: PathBuf) -> io::Result<FileOpen<()>> {
-        if self.shared.has_sync_failed(self.handle, &path) {
-            return Err(io::Error::other("writeback sync failed"));
+    /// Verifies ancestors and flushes a freshly opened descriptor without caching it.
+    pub(in crate::mirror) async fn open_and_sync(
+        self,
+        resolved: ResolvedPath,
+    ) -> Result<FileOpen<()>, PathCheckError> {
+        if self.shared.has_sync_failed(self.handle, resolved.path()) {
+            return Err(io::Error::other("writeback sync failed").into());
         }
         tokio::task::spawn_blocking(move || {
             let entry = self;
@@ -237,7 +246,9 @@ impl VacantEntry {
                 handle,
                 ..
             } = entry;
-            let FileOpen::Opened(file) = OpenFile::open_write_blocking(path)? else {
+            verify_parent_dir_blocking(resolved.ancestors_below_root())?;
+            let FileOpen::Opened(file) = OpenFile::open_write_blocking(resolved.into_path())?
+            else {
                 return Ok(FileOpen::NotRegularFile);
             };
             let sync = file.begin_sync();

@@ -1,5 +1,6 @@
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
+pub(in crate::mirror) use std::os::windows::fs::symlink_file as create_symlink_blocking;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 

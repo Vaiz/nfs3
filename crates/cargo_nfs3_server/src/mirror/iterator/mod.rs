@@ -14,8 +14,18 @@ use super::{DirectoryCursor, Fs, ListingMode, ResolvedPath};
 pub(super) struct CachedIterator<'a>(Option<ActiveDirectory<'a>>);
 
 impl<'a> CachedIterator<'a> {
-    pub(super) const fn new(fs: &'a Fs, dir: ResolvedPath, cursor: DirectoryCursor) -> Self {
-        Self(Some(ActiveDirectory::new(fs, dir, cursor)))
+    pub(super) const fn new(
+        fs: &'a Fs,
+        dir: ResolvedPath,
+        cursor: DirectoryCursor,
+        verified_generation: u64,
+    ) -> Self {
+        Self(Some(ActiveDirectory::new(
+            fs,
+            dir,
+            cursor,
+            verified_generation,
+        )))
     }
 
     async fn take_next(&mut self, mode: ListingMode) -> NextResult<YieldedEntry<'a>> {
