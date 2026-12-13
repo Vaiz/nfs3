@@ -107,7 +107,7 @@ enum TransactionStatus {
     Completed(Instant),
 }
 
-/// Marks an RPC complete when its handler exits normally or is cancelled.
+/// Marks an RPC complete when its handler finishes, is cancelled, or panics.
 #[must_use]
 pub(crate) struct TransactionGuard<'a> {
     tracker: &'a TransactionTracker,
@@ -116,11 +116,12 @@ pub(crate) struct TransactionGuard<'a> {
 
 impl Drop for TransactionGuard<'_> {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            return;
-        }
+        let mut state = match self.tracker.state.lock() {
+            Ok(state) => state,
+            Err(_) if std::thread::panicking() => return,
+            Err(error) => panic!("lock is poisoned: {error}"),
+        };
         let now = Instant::now();
-        let mut state = self.tracker.state.lock().expect("lock is poisoned");
         state.complete(self.xid, now);
         self.tracker.prune_expired(&mut state, now);
         while state.entries.len() > self.tracker.trim_limit {
@@ -206,5 +207,42 @@ mod tests {
         tracker.prune_expired(&mut state, later + retention * 2);
         assert!(state.entries.is_empty());
         assert!(state.completed_order.is_empty());
+    }
+
+    #[test]
+    fn completes_and_trims_xid_when_handler_panics() {
+        let tracker = TransactionTracker::with_config(DEFAULT_RETENTION_PERIOD, 2);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = tracker.start(10).expect("start panicked call");
+            panic!("simulated handler panic");
+        }));
+        assert!(result.is_err());
+
+        // Still deduplicated immediately after panic, but recorded as completed so it trims.
+        assert!(tracker.start(10).is_none());
+        drop(tracker.start(11).expect("start second call"));
+        drop(tracker.start(12).expect("start third call"));
+
+        let _reused = tracker
+            .start(10)
+            .expect("panicked XID should be trimmed as a completed entry");
+    }
+
+    #[test]
+    fn skips_cleanup_during_unwind_when_lock_is_poisoned() {
+        let tracker = TransactionTracker::new();
+        let guard = tracker.start(1).expect("start call");
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _locked = tracker.state.lock().expect("acquire state lock");
+            panic!("poison tracker lock");
+        }));
+        assert!(tracker.state.is_poisoned());
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard;
+            panic!("unwind with poisoned tracker");
+        }));
+        assert!(result.is_err());
     }
 }
