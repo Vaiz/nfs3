@@ -29,7 +29,7 @@ use nfs3_server::vfs::{
     FileHandleU64, NfsFileSystem, NfsReadFileSystem, ReadDirIterator, ReadDirPlusIterator,
     VFSCapabilities,
 };
-use open_file::{FileOpen, OpenFile, WriteSync};
+use open_file::{FileOpen, WriteSync};
 use symbols_cache::{EntryName, HandleLookup, LookupName, ResolvedPath, SymbolsCache};
 use tokio::fs::DirBuilder;
 use tracing::debug;
@@ -152,11 +152,7 @@ impl NfsReadFileSystem for Fs {
             Lookup::Miss(entry) => entry,
         };
         let path = self.path(id)?;
-        let FileOpen::Opened(file) = OpenFile::open_read(path).await.map_err(map_io_error)? else {
-            return Err(nfsstat3::NFS3ERR_INVAL);
-        };
-        let chunk = file.read(offset, count).await.map_err(map_io_error)?;
-        entry.insert(&file);
+        let chunk = map_regular_file(entry.open_and_read(path, offset, count).await)?;
         Ok((chunk.data, chunk.eof))
     }
 
@@ -233,6 +229,13 @@ fn map_io_error(err: std::io::Error) -> nfsstat3 {
     }
 }
 
+fn map_regular_file<T>(result: std::io::Result<FileOpen<T>>) -> Result<T, nfsstat3> {
+    match result.map_err(map_io_error)? {
+        FileOpen::Opened(value) => Ok(value),
+        FileOpen::NotRegularFile => Err(nfsstat3::NFS3ERR_INVAL),
+    }
+}
+
 const fn committed_stability(sync: WriteSync) -> stable_how {
     match sync {
         WriteSync::Deferred => stable_how::UNSTABLE,
@@ -282,13 +285,7 @@ impl NfsFileSystem for Fs {
             Lookup::Miss(entry) => entry,
         };
         let path = self.path(id)?;
-        let FileOpen::Opened(file) = OpenFile::open_write(path).await.map_err(map_io_error)? else {
-            return Err(nfsstat3::NFS3ERR_INVAL);
-        };
-        let written = entry
-            .insert_and_write(file, offset, data, sync)
-            .await
-            .map_err(map_io_error)?;
+        let written = map_regular_file(entry.open_and_write(path, offset, data, sync).await)?;
         Ok((
             metadata_to_fattr3(id.as_u64(), &written.metadata),
             committed_stability(written.sync),
@@ -505,17 +502,10 @@ impl NfsFileSystem for Fs {
     async fn commit(&self, id: &Self::Handle, _offset: u64, _count: u32) -> Result<(), nfsstat3> {
         let id = *id;
         match self.file_cache.lookup_writable(id).await {
-            Lookup::Hit(occupied) if occupied.has_sync_failed() => Err(nfsstat3::NFS3ERR_IO),
             Lookup::Hit(occupied) => occupied.sync_all().await.map_err(map_io_error),
             Lookup::Miss(entry) => {
                 let path = self.path(id)?;
-                if entry.has_sync_failed(&path) {
-                    return Err(nfsstat3::NFS3ERR_IO);
-                }
-                match OpenFile::open_write(path).await.map_err(map_io_error)? {
-                    FileOpen::Opened(file) => entry.sync_all(file).await.map_err(map_io_error),
-                    FileOpen::NotRegularFile => Err(nfsstat3::NFS3ERR_INVAL),
-                }
+                map_regular_file(entry.open_and_sync(path).await)
             }
         }
     }

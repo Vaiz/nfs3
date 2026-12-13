@@ -1,5 +1,9 @@
+use std::io::ErrorKind;
+
+use bytes::Bytes;
+
 use super::*;
-use crate::mirror::open_file::FileOpen;
+use crate::mirror::open_file::{FileOpen, WriteSync};
 
 async fn miss(cache: &FileCache, id: FileHandleU64) -> VacantEntry<'_> {
     let Lookup::Miss(entry) = cache.lookup(id).await else {
@@ -9,11 +13,153 @@ async fn miss(cache: &FileCache, id: FileHandleU64) -> VacantEntry<'_> {
 }
 
 async fn open_test_file(path: PathBuf) -> OpenFile {
+    tokio::task::spawn_blocking(move || {
+        std::fs::write(&path, b"data").unwrap();
+        let FileOpen::Opened(file) = OpenFile::open_read_blocking(path).unwrap() else {
+            panic!("expected a regular file");
+        };
+        file
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn cold_read_returns_data_and_caches_only_regular_descriptors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
     std::fs::write(&path, b"data").unwrap();
-    let FileOpen::Opened(file) = OpenFile::open_read(path).await.unwrap() else {
-        panic!("expected a regular file");
+    let cache = FileCache::new();
+    let id = FileHandleU64::new(2);
+    let FileOpen::Opened(chunk) = miss(&cache, id)
+        .await
+        .open_and_read(path, 1, 8)
+        .await
+        .unwrap()
+    else {
+        panic!("expected to read the regular file");
     };
-    file
+    assert_eq!(chunk.data, b"ata"[..]);
+    assert!(chunk.eof);
+    assert!(matches!(cache.lookup(id).await, Lookup::Hit(_)));
+
+    let directory = FileHandleU64::new(3);
+    let error = miss(&cache, directory)
+        .await
+        .open_and_read(dir.path().to_path_buf(), 0, 1)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::IsADirectory);
+    assert!(matches!(cache.lookup(directory).await, Lookup::Miss(_)));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cold_read_follows_symlinks_without_caching_them() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("file"), b"data").unwrap();
+    let path = dir.path().join("link");
+    std::os::unix::fs::symlink("file", &path).unwrap();
+    let cache = FileCache::new();
+    let id = FileHandleU64::new(2);
+    let FileOpen::Opened(chunk) = miss(&cache, id)
+        .await
+        .open_and_read(path, 0, 4)
+        .await
+        .unwrap()
+    else {
+        panic!("expected to read the symlink target");
+    };
+    assert_eq!(chunk.data, b"data"[..]);
+    assert!(matches!(cache.lookup(id).await, Lookup::Miss(_)));
+}
+
+#[tokio::test]
+async fn cold_write_to_a_path_with_recorded_failure_is_durable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    let cache = FileCache::new();
+    let id = FileHandleU64::new(2);
+    let file = failed_file(path.clone()).await;
+    FileCache::retire_in(&cache.state, id, &file);
+    drop(file);
+
+    let FileOpen::Opened(written) = miss(&cache, id)
+        .await
+        .open_and_write(
+            path.clone(),
+            0,
+            Bytes::from_static(b"new"),
+            WriteSync::Deferred,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected to write the regular file");
+    };
+    assert_eq!(written.sync, WriteSync::Durable);
+    assert_eq!(std::fs::read(path).unwrap(), b"newa");
+    assert!(matches!(cache.lookup_writable(id).await, Lookup::Hit(_)));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_cold_write_retires_the_published_descriptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    std::fs::write(&path, b"data").unwrap();
+    let cache = FileCache::new();
+    let id = FileHandleU64::new(2);
+    let write = miss(&cache, id).await;
+    let older = miss(&cache, id).await;
+
+    // The offset is -1 when passed to pwrite's signed off_t.
+    let Err(error) = write
+        .open_and_write(
+            path.clone(),
+            u64::MAX,
+            Bytes::from_static(b"new"),
+            WriteSync::Deferred,
+        )
+        .await
+    else {
+        panic!("expected the positional write to fail");
+    };
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(std::fs::read(&path).unwrap(), b"data");
+    assert!(matches!(cache.lookup(id).await, Lookup::Miss(_)));
+    assert!(!FileCache::has_sync_failed_in(&cache.state, id, &path));
+
+    // Retiring a published entry invalidates slots obtained before the write.
+    assert!(older.insert(&open_test_file(path).await).is_none());
+}
+
+#[tokio::test]
+async fn cold_commit_distinguishes_open_errors_from_recorded_sync_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    let cache = FileCache::new();
+    let id = FileHandleU64::new(2);
+    let missing = miss(&cache, id).await.open_and_sync(path.clone()).await;
+    assert_eq!(missing.unwrap_err().kind(), ErrorKind::NotFound);
+    assert!(!FileCache::has_sync_failed_in(&cache.state, id, &path));
+
+    std::fs::write(&path, b"data").unwrap();
+    assert!(matches!(
+        miss(&cache, id)
+            .await
+            .open_and_sync(path.clone())
+            .await
+            .unwrap(),
+        FileOpen::Opened(())
+    ));
+    let file = failed_file(path.clone()).await;
+    FileCache::retire_in(&cache.state, id, &file);
+    drop(file);
+    std::fs::remove_file(&path).unwrap();
+
+    let failed = miss(&cache, id).await.open_and_sync(path).await;
+    assert_eq!(failed.unwrap_err().to_string(), "writeback sync failed");
 }
 
 #[tokio::test]
@@ -202,7 +348,7 @@ async fn stale_read_entries_cannot_evict_or_downgrade_a_writable_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file");
     let read_only = open_test_file(path.clone()).await;
-    let FileOpen::Opened(writable) = OpenFile::open_write(path).await.unwrap() else {
+    let FileOpen::Opened(writable) = OpenFile::open_write_blocking(path).unwrap() else {
         panic!("expected a writable descriptor");
     };
     let cache = FileCache::new();
@@ -218,9 +364,8 @@ async fn stale_read_entries_cannot_evict_or_downgrade_a_writable_replacement() {
     let Lookup::Miss(racing_write) = cache.lookup_writable(id).await else {
         panic!("expected a second slot before the upgrade");
     };
-    let FileOpen::Opened(other) = OpenFile::open_write(writable.path().to_path_buf())
-        .await
-        .unwrap()
+    let FileOpen::Opened(other) =
+        OpenFile::open_write_blocking(writable.path().to_path_buf()).unwrap()
     else {
         panic!("expected a second writable descriptor");
     };
@@ -238,13 +383,17 @@ async fn stale_read_entries_cannot_evict_or_downgrade_a_writable_replacement() {
 }
 
 async fn failed_file(path: PathBuf) -> OpenFile {
-    std::fs::write(&path, b"data").unwrap();
-    let FileOpen::Opened(file) = OpenFile::open_write(path).await.unwrap() else {
-        panic!("expected a writable descriptor");
-    };
-    file.fail_next_sync();
-    assert!(file.sync_all().await.is_err());
-    file
+    tokio::task::spawn_blocking(move || {
+        std::fs::write(&path, b"data").unwrap();
+        let FileOpen::Opened(file) = OpenFile::open_write_blocking(path).unwrap() else {
+            panic!("expected a writable descriptor");
+        };
+        file.fail_next_sync();
+        assert!(file.sync_all_blocking().is_err());
+        file
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]

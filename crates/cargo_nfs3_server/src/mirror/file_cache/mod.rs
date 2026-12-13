@@ -13,7 +13,7 @@ pub(super) use entry::{HitRead, HitWrite, Lookup, OccupiedEntry, VacantEntry};
 use nfs3_server::vfs::FileHandleU64;
 use tokio::sync::RwLock;
 
-use super::OpenFile;
+use super::open_file::OpenFile;
 
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_MAX_CAPACITY: NonZeroUsize = NonZeroUsize::new(64).unwrap();
@@ -35,6 +35,13 @@ impl CachedFile {
     fn is_idle(&self, now: Instant, idle_timeout: Duration) -> bool {
         now.saturating_duration_since(self.last_used) >= idle_timeout
     }
+}
+
+struct PublishedFile {
+    sync_failed: bool,
+    expired: Vec<CachedFile>,
+    evicted: Option<CachedFile>,
+    replaced: Option<CachedFile>,
 }
 
 #[derive(Debug, Default)]
@@ -109,6 +116,54 @@ impl CacheState {
 
     fn take_expired(&mut self, now: Instant, idle_timeout: Duration) -> Vec<CachedFile> {
         self.extract_entries(|entry| entry.is_idle(now, idle_timeout))
+    }
+
+    fn publish(
+        &mut self,
+        handle: FileHandleU64,
+        generation: u64,
+        file: &OpenFile,
+        max_capacity: NonZeroUsize,
+        idle_timeout: Duration,
+    ) -> Option<PublishedFile> {
+        if self.generation != generation
+            || self
+                .entries
+                .get(&handle)
+                .is_some_and(|entry| entry.file.is_writable())
+        {
+            return None;
+        }
+
+        let now = Instant::now();
+        let mut expired = Vec::new();
+        let mut evicted = None;
+        if !self.entries.contains_key(&handle) && self.entries.len() >= max_capacity.get() {
+            expired = self.take_expired(now, idle_timeout);
+            if self.entries.len() >= max_capacity.get()
+                && let Some(least_recent) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(handle, _)| *handle)
+            {
+                evicted = self.remove_entry(least_recent);
+            }
+        }
+        let replaced = self.remove_entry(handle);
+        self.entries.insert(
+            handle,
+            CachedFile {
+                file: file.clone(),
+                last_used: now,
+            },
+        );
+        Some(PublishedFile {
+            sync_failed: self.descriptor_sync_failed(file),
+            expired,
+            evicted,
+            replaced,
+        })
     }
 }
 
@@ -205,6 +260,34 @@ impl FileCache {
             generation: state.generation,
             guard,
         })
+    }
+
+    fn publish_in(
+        state: &Mutex<CacheState>,
+        handle: FileHandleU64,
+        generation: u64,
+        file: &OpenFile,
+        max_capacity: NonZeroUsize,
+        idle_timeout: Duration,
+    ) -> Option<bool> {
+        if !file.is_cacheable() {
+            return None;
+        }
+        let published = state.lock().expect("lock is poisoned").publish(
+            handle,
+            generation,
+            file,
+            max_capacity,
+            idle_timeout,
+        );
+        let PublishedFile {
+            sync_failed,
+            expired,
+            evicted,
+            replaced,
+        } = published?;
+        drop((expired, evicted, replaced));
+        Some(sync_failed)
     }
 
     fn has_sync_failed_in(state: &Mutex<CacheState>, handle: FileHandleU64, path: &Path) -> bool {
