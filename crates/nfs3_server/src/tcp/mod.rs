@@ -2,7 +2,6 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow;
 use tokio::io::AsyncWriteExt;
@@ -14,7 +13,6 @@ use crate::context::{RPCContext, root_read_limit};
 use crate::export_path::ExportPath;
 use crate::rpcwire::messages::RpcRecordReader;
 use crate::rpcwire::read_and_dispatch_loop;
-use crate::transaction_tracker::TransactionTracker;
 use crate::vfs::adapters::ReadOnlyAdapter;
 use crate::vfs::handle::FileHandleConverter;
 use crate::vfs::{NfsFileSystem, NfsReadFileSystem};
@@ -25,7 +23,7 @@ pub(crate) mod listener;
 pub use builder::Builder;
 
 // Shared budget for running RPC calls and completed replies waiting to be written.
-const REPLY_QUEUE_CAPACITY: usize = 16;
+const REPLY_QUEUE_CAPACITY: usize = 64;
 
 /// A NFS Tcp Connection Handler
 pub struct NFSTcpListener<T: NfsFileSystem + 'static> {
@@ -35,16 +33,8 @@ pub struct NFSTcpListener<T: NfsFileSystem + 'static> {
     mount_signal: Option<mpsc::Sender<bool>>,
     export_path: ExportPath,
     max_rpc_record_size: Option<NonZeroUsize>,
-    transaction_tracker: Arc<TransactionTracker>,
     read_limit: u32,
     file_handle_converter: FileHandleConverter,
-    stop_notify: Arc<tokio::sync::Notify>,
-}
-
-impl<T: NfsFileSystem + 'static> Drop for NFSTcpListener<T> {
-    fn drop(&mut self) {
-        self.stop_notify.notify_waiters();
-    }
 }
 
 #[must_use]
@@ -142,9 +132,7 @@ impl<T: NfsFileSystem + 'static> NFSTcpListener<T> {
             mount_signal: None,
             export_path,
             max_rpc_record_size,
-            transaction_tracker: Self::new_transaction_tracker(),
             read_limit,
-            stop_notify: Arc::new(tokio::sync::Notify::new()),
             file_handle_converter,
         })
     }
@@ -223,18 +211,6 @@ impl<T: NfsFileSystem + 'static> NFSTcpListener<T> {
         let listener = TcpListener::bind(&ipstr).await?;
         info!("Listening on {ipstr}");
         Ok(listener)
-    }
-
-    fn new_transaction_tracker() -> Arc<TransactionTracker> {
-        const TRANSACTION_LIFETIME: Duration = Duration::from_secs(60);
-        const MAX_ACTIVE_TRANSACTIONS: u16 = 256;
-        const TRANSACTION_TRIM_THRESHOLD: usize = 2048;
-
-        Arc::new(TransactionTracker::new(
-            TRANSACTION_LIFETIME,
-            MAX_ACTIVE_TRANSACTIONS,
-            TRANSACTION_TRIM_THRESHOLD,
-        ))
     }
 
     /// Sets an optional NFS export name.

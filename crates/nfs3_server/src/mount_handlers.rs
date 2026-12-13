@@ -151,7 +151,7 @@ where
     T: crate::vfs::NfsFileSystem,
 {
     List(vec![export_node {
-        ex_dir: context.export_path.into_dirpath(),
+        ex_dir: context.export_path.to_dirpath(),
         ex_groups: List::default(),
     }])
 }

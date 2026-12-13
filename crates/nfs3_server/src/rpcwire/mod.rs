@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use call::{DecodedCall, RpcCall, RpcCallOutcome};
 use messages::RpcRecordReader;
-use nfs3_types::rpc::{accept_stat_data, auth_flavor, auth_stat, auth_unix, call_body};
+use nfs3_types::rpc::{accept_stat_data, auth_flavor, auth_stat, auth_unix};
 use nfs3_types::xdr_codec::{Decoder, Encoded, Error, Pack, Unpack};
 use nfs3_types::{nfs3 as nfs, portmap};
 use tokio::io::AsyncRead;
@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, trace, warn};
 
 use crate::context::RPCContext;
-use crate::transaction_tracker::{self, TransactionError, TransactionLock};
+use crate::transaction_tracker::TransactionError;
 use crate::vfs::NfsFileSystem;
 use crate::{mount_handlers, nfs_handlers, portmap_handlers};
 
@@ -62,21 +62,32 @@ where
         return message.into_auth_error(auth_stat::AUTH_TOOWEAK);
     }
 
-    let transaction = lock_transaction(
-        &context.transaction_tracker,
-        &context.client_addr,
-        xid,
-        call,
-    );
-    if let Err(msg) = transaction {
-        match msg {
-            Some(err) => return message.into_error_reply(err),
-            None => {
-                // This is a retransmission, so we don't need to do anything
-                return Ok(RpcCallOutcome::NoReply);
-            }
+    let tx_context = context.clone();
+    let _transaction = match tx_context.transactions.start(xid, Instant::now()) {
+        Ok(lock) => lock,
+        Err(TransactionError::AlreadyExists) => {
+            info!(
+                xid,
+                client_addr = %context.client_addr,
+                prog,
+                vers = call.vers,
+                proc = call.proc,
+                "Retransmission detected"
+            );
+            return Ok(RpcCallOutcome::NoReply);
         }
-    }
+        Err(TransactionError::TooManyRequests) => {
+            warn!(
+                xid,
+                client_addr = %context.client_addr,
+                prog,
+                vers = call.vers,
+                proc = call.proc,
+                "Too many requests"
+            );
+            return message.into_error_reply(accept_stat_data::SYSTEM_ERR);
+        }
+    };
 
     match prog {
         portmap::PROGRAM => portmap_handlers::handle_portmap(context, message, args).await,
@@ -127,30 +138,6 @@ pub(crate) fn unpack_exact<T: Unpack>(mut input: Decoder) -> Result<T, Error> {
         return Err(Error::TrailingBytes(input.remaining()));
     }
     Ok(value)
-}
-
-fn lock_transaction(
-    transaction_tracker: &transaction_tracker::TransactionTracker,
-    client_addr: &str,
-    xid: u32,
-    call: &call_body<'_>,
-) -> Result<TransactionLock, Option<accept_stat_data>> {
-    let transaction = transaction_tracker.start_transaction(client_addr, xid, Instant::now());
-
-    match transaction {
-        Ok(lock) => Ok(lock),
-        Err(TransactionError::AlreadyExists) => {
-            info!(
-                "Retransmission detected, xid: {xid}, client_addr: {client_addr}, call: {call:?}",
-            );
-            Err(None)
-        }
-        Err(TransactionError::TooManyRequests) => {
-            warn!("Too many requests, xid: {xid}, client_addr: {client_addr}, call: {call:?}",);
-
-            Err(Some(accept_stat_data::SYSTEM_ERR))
-        }
-    }
 }
 
 /// Reads RPC records and dispatches each complete call in its own task.

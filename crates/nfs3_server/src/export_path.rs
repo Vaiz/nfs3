@@ -31,8 +31,8 @@ impl ExportPath {
         std::str::from_utf8(&self.0.0).expect("ExportPath is constructed from UTF-8")
     }
 
-    pub(crate) fn into_dirpath(self) -> dirpath<'static> {
-        self.0
+    pub(crate) fn to_dirpath(&self) -> dirpath<'static> {
+        self.0.clone()
     }
 }
 
@@ -45,7 +45,7 @@ mod tests {
         for (name, expected) in [("/", "/"), ("", "/"), ("///", "/"), ("a/", "/a")] {
             let path = ExportPath::try_new(name).unwrap();
             assert_eq!(path.as_str(), expected);
-            assert_eq!(path.into_dirpath().0.as_ref(), expected.as_bytes());
+            assert_eq!(path.to_dirpath().0.as_ref(), expected.as_bytes());
         }
     }
 

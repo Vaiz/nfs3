@@ -37,7 +37,6 @@ pub use nfs3_types;
 #[cfg(feature = "__test_reexports")]
 pub mod test_reexports {
     pub use crate::context::RPCContext;
-    pub use crate::transaction_tracker::TransactionTracker;
 
     pub async fn process_socket<IO, T>(
         socket: IO,

@@ -4,11 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use super::{NFSTcp, NFSTcpListener, process_socket};
 use crate::context::RPCContext;
-use crate::transaction_tracker::Cleaner;
 use crate::vfs::NfsFileSystem;
 
 enum AcceptAction {
@@ -102,28 +101,18 @@ impl<T: NfsFileSystem + 'static> NFSTcp for NFSTcpListener<T> {
     }
 
     async fn handle_forever(&self) -> io::Result<()> {
-        let cleaner_future = Cleaner::new(
-            Arc::clone(&self.transaction_tracker),
-            Duration::from_secs(10),
-            Arc::clone(&self.stop_notify),
-        )
-        .run();
-        tokio::spawn(cleaner_future);
-
         loop {
             let (socket, peer_addr) = accept_with_retry(|| self.listener.accept()).await?;
-            let context = RPCContext {
-                local_port: self.local_addr.port(),
-                client_addr: peer_addr.to_string(),
-                vfs: Arc::clone(&self.arcfs),
-                mount_signal: self.mount_signal.clone(),
-                export_path: self.export_path.clone(),
-                transaction_tracker: Arc::clone(&self.transaction_tracker),
-                read_limit: self.read_limit,
-                file_handle_converter: self.file_handle_converter,
-            };
-            info!("Accepting connection from {}", context.client_addr);
-            debug!("Accepting socket {:?} {:?}", socket, context);
+            let context = RPCContext::new(
+                self.local_addr.port(),
+                peer_addr,
+                Arc::clone(&self.arcfs),
+                self.mount_signal.clone(),
+                self.export_path.clone(),
+                self.read_limit,
+                self.file_handle_converter,
+            );
+            info!(client_addr = %context.client_addr, "Accepting connection");
             let max_rpc_record_size = self.max_rpc_record_size;
             tokio::spawn(async move {
                 let _ = socket.set_nodelay(true);
