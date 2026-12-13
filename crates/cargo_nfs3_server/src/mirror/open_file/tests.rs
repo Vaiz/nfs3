@@ -44,25 +44,33 @@ async fn concurrent_reads_preserve_offsets_and_eof() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file");
     std::fs::write(&path, b"abcdef").unwrap();
-    let FileOpen::Opened(file) = OpenFile::open_read_blocking(path).unwrap() else {
+    let FileOpen::Opened(OpenedRead { file, .. }) =
+        OpenFile::open_and_read_blocking(path, 0, 0).unwrap()
+    else {
         panic!("expected a regular file");
     };
     assert!(file.is_cacheable());
 
     let other = file.clone();
     let (first, second) = tokio::join!(
-        tokio::task::spawn_blocking(move || other.read_blocking(1, 2)),
+        tokio::task::spawn_blocking(move || other.read_if_same_blocking(1, 2)),
         tokio::task::spawn_blocking({
             let file = file.clone();
-            move || file.read_blocking(4, 9)
+            move || file.read_if_same_blocking(4, 9)
         }),
     );
-    let first = first.unwrap().unwrap();
-    let second = second.unwrap().unwrap();
+    let ReadOutcome::Read(first) = first.unwrap().unwrap() else {
+        panic!("expected the descriptor to remain valid");
+    };
+    let ReadOutcome::Read(second) = second.unwrap().unwrap() else {
+        panic!("expected the descriptor to remain valid");
+    };
     assert_eq!((first.data, first.eof), (Bytes::from_static(b"bc"), false));
     assert_eq!((second.data, second.eof), (Bytes::from_static(b"ef"), true));
     for (offset, count, eof) in [(5, 0, false), (6, 0, true), (u64::MAX, 1, true)] {
-        let chunk = file.read_blocking(offset, count).unwrap();
+        let ReadOutcome::Read(chunk) = file.read_if_same_blocking(offset, count).unwrap() else {
+            panic!("expected the descriptor to remain valid");
+        };
         assert_eq!((chunk.data, chunk.eof), (Bytes::new(), eof));
     }
 }
@@ -156,7 +164,7 @@ fn cached_write_rejects_descriptor_after_sync_failure_without_writing() {
         WriteOutcome::Stale
     ));
     assert_eq!(std::fs::read(path).unwrap(), b"file");
-    let error = file.sync_all_blocking().unwrap_err();
+    let error = file.begin_sync().run().unwrap_err();
     assert_eq!(error.to_string(), "cached file previously failed to sync");
 }
 
@@ -245,15 +253,15 @@ fn deferred_write_waits_for_commit_to_sync() {
     assert_eq!(std::fs::read(&path).unwrap(), b"new");
     assert_eq!(file.0.started_epoch.load(Ordering::Acquire), 0);
 
-    file.sync_all_blocking().unwrap();
+    file.clone().begin_sync().run().unwrap();
     assert_eq!(file.0.sync_state.lock().unwrap().synced_seq, 1);
     file.fail_next_sync();
     assert_eq!(
-        file.sync_all_blocking().unwrap_err().kind(),
+        file.clone().begin_sync().run().unwrap_err().kind(),
         ErrorKind::StorageFull
     );
     assert_eq!(
-        file.sync_all_blocking().unwrap_err().kind(),
+        file.begin_sync().run().unwrap_err().kind(),
         ErrorKind::Other
     );
 }
@@ -299,7 +307,9 @@ fn cached_descriptor_is_stale_after_permission_change() {
     let path = dir.path().join("file");
     std::fs::write(&path, b"file").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let FileOpen::Opened(file) = OpenFile::open_read_blocking(path.clone()).unwrap() else {
+    let FileOpen::Opened(OpenedRead { file, .. }) =
+        OpenFile::open_and_read_blocking(path.clone(), 0, 0).unwrap()
+    else {
         panic!("expected a regular file");
     };
     assert!(matches!(

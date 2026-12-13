@@ -185,22 +185,6 @@ impl OpenFile {
         offset: u64,
         count: u32,
     ) -> io::Result<FileOpen<OpenedRead>> {
-        let FileOpen::Opened((file, len)) = Self::open_read_with_len(path)? else {
-            return Ok(FileOpen::NotRegularFile);
-        };
-        let chunk = file.read_with_len(len, offset, count)?;
-        Ok(FileOpen::Opened(OpenedRead { file, chunk }))
-    }
-
-    #[cfg(test)]
-    pub(super) fn open_read_blocking(path: PathBuf) -> io::Result<FileOpen<Self>> {
-        match Self::open_read_with_len(path)? {
-            FileOpen::Opened((file, _)) => Ok(FileOpen::Opened(file)),
-            FileOpen::NotRegularFile => Ok(FileOpen::NotRegularFile),
-        }
-    }
-
-    fn open_read_with_len(path: PathBuf) -> io::Result<FileOpen<(Self, u64)>> {
         let link_meta = std::fs::symlink_metadata(&path)?;
         let regular = if link_meta.is_symlink() {
             is_regular_not_directory(&std::fs::metadata(&path)?)?
@@ -217,10 +201,9 @@ impl OpenFile {
         }
         let identity = FileIdentity::from_metadata(&file_meta);
         let cacheable = link_meta.is_file() && FileIdentity::from_metadata(&link_meta) == identity;
-        Ok(FileOpen::Opened((
-            Self::new(file, path, Access::ReadOnly, cacheable, identity),
-            file_meta.len(),
-        )))
+        let file = Self::new(file, path, Access::ReadOnly, cacheable, identity);
+        let chunk = file.read_with_len(file_meta.len(), offset, count)?;
+        Ok(FileOpen::Opened(OpenedRead { file, chunk }))
     }
 
     /// Opens a regular file for reading and writing, or for writing only if
@@ -283,11 +266,6 @@ impl OpenFile {
     /// Returns whether the descriptor was opened with write access.
     pub(super) fn is_writable(&self) -> bool {
         matches!(self.0.access, Access::ReadWrite | Access::WriteOnly)
-    }
-
-    #[cfg(test)]
-    fn read_blocking(&self, offset: u64, count: u32) -> io::Result<ReadChunk> {
-        self.read_with_len(self.0.file.metadata()?.len(), offset, count)
     }
 
     /// Reads only if both path and descriptor still match the recorded metadata.
@@ -396,15 +374,11 @@ impl OpenFile {
     }
 
     /// Captures the sync epoch before scheduling a flush of this descriptor.
+    /// On a cache hit, capturing it on the async thread lets concurrent COMMITs
+    /// share a flush that started after they arrived, even while queued.
     pub(super) fn begin_sync(self) -> PendingSync {
         let epoch = self.0.started_epoch.load(Ordering::Acquire);
         PendingSync { file: self, epoch }
-    }
-
-    /// Flushes the entire descriptor without rechecking its path.
-    pub(super) fn sync_all_blocking(&self) -> io::Result<()> {
-        let epoch = self.0.started_epoch.load(Ordering::Acquire);
-        self.sync(SyncTarget::AfterEpoch(epoch))
     }
 
     /// Returns whether a sync on this descriptor has failed.

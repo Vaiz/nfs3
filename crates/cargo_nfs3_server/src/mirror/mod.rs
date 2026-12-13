@@ -140,11 +140,11 @@ impl NfsReadFileSystem for Fs {
         // Symbol handles are never remapped, and only resolved handles can be cached.
         let entry = match self.file_cache.lookup(id).await {
             Lookup::Hit(occupied) => {
-                match occupied
+                let outcome = occupied
                     .read_if_same(offset, count)
                     .await
-                    .map_err(map_io_error)?
-                {
+                    .map_err(map_io_error)?;
+                match outcome {
                     file_cache::HitRead::Read(chunk) => return Ok((chunk.data, chunk.eof)),
                     file_cache::HitRead::Stale(entry) => entry,
                 }
@@ -268,11 +268,11 @@ impl NfsFileSystem for Fs {
         };
         let entry = match self.file_cache.lookup_writable(id).await {
             Lookup::Hit(occupied) => {
-                match occupied
+                let outcome = occupied
                     .write_if_same(offset, &data, sync)
                     .await
-                    .map_err(map_io_error)?
-                {
+                    .map_err(map_io_error)?;
+                match outcome {
                     file_cache::HitWrite::Written(written) => {
                         return Ok((
                             metadata_to_fattr3(id.as_u64(), &written.metadata),
