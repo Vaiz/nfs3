@@ -1,9 +1,8 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::{self, DirEntry as FsDirEntry, Metadata, ReadDir};
-use std::io::{self, ErrorKind};
-use std::mem;
 use std::path::{Path, PathBuf};
+use std::{io, mem};
 
 use tokio::task::spawn_blocking;
 use tracing::{debug, warn};
@@ -139,13 +138,10 @@ pub(super) struct DirectoryCursor {
 }
 
 impl DirectoryCursor {
-    /// Validates and opens a directory, then prefetches its first batch.
+    /// Opens a validated directory and prefetches its first batch.
     pub(super) async fn open(path: &Path, mode: ListingMode) -> io::Result<Self> {
         let dir_path = Box::from(path);
         spawn_blocking(move || {
-            if !fs::symlink_metadata(&dir_path)?.is_dir() {
-                return Err(io::Error::from(ErrorKind::NotADirectory));
-            }
             let stream = fs::read_dir(&dir_path)?;
             let mut cursor = Self {
                 dir_path,

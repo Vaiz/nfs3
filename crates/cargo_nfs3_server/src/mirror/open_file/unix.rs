@@ -1,6 +1,7 @@
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::OpenOptionsExt;
+pub(in crate::mirror) use std::os::unix::fs::symlink as create_symlink_blocking;
 use std::path::Path;
 
 use super::{OpenedWriteFile, open_write_with_options};

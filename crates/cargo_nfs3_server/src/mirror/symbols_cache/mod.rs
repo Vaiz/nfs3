@@ -95,6 +95,7 @@ fn is_valid_windows_name(bytes: &[u8]) -> bool {
 pub(super) struct ResolvedPath {
     id: FileHandleU64,
     path: PathBuf,
+    depth: usize,
 }
 
 impl ResolvedPath {
@@ -113,6 +114,21 @@ impl ResolvedPath {
     pub(super) fn join(&self, name: EntryName<'_>) -> PathBuf {
         self.path.join(name)
     }
+
+    /// Returns the parent components below the export root, shallowest first.
+    pub(super) fn ancestors_below_root(&self) -> impl Iterator<Item = &Path> {
+        ancestors_top_down(&self.path, self.depth)
+    }
+
+    pub(super) const fn is_export_root(&self) -> bool {
+        self.depth == 0
+    }
+}
+
+fn ancestors_top_down(path: &Path, depth: usize) -> impl DoubleEndedIterator<Item = &Path> {
+    (1..depth)
+        .rev()
+        .filter_map(|index| path.ancestors().nth(index))
 }
 
 #[derive(Clone, Copy)]
@@ -136,26 +152,41 @@ impl<'a> LookupName<'a> {
 pub(super) enum HandleLookup<'a> {
     Hit(FileHandleU64),
     Relative {
-        dir_path: PathBuf,
+        dir: ResolvedPath,
         target: FileHandleU64,
     },
-    Miss(VacantHandle<'a>),
+    Miss {
+        candidate: CandidatePath,
+        slot: VacantHandle<'a>,
+    },
 }
 
-/// A cold lookup's candidate. No lock is held while the caller verifies the path.
-#[must_use]
-pub(super) struct VacantHandle<'a> {
-    cache: &'a SymbolsCache,
-    parent_id: FileHandleU64,
+/// The owned path for a cold lookup, separate from its insertion slot.
+pub(super) struct CandidatePath {
     path: PathBuf,
-    name: EntryName<'a>,
+    depth: usize,
 }
 
-impl VacantHandle<'_> {
+impl CandidatePath {
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
 
+    /// Returns the candidate's ancestors below the export root, shallowest first.
+    pub(super) fn ancestors_below_root(&self) -> impl DoubleEndedIterator<Item = &Path> {
+        ancestors_top_down(&self.path, self.depth)
+    }
+}
+
+/// Registers the candidate only after the caller has validated its path.
+#[must_use]
+pub(super) struct VacantHandle<'a> {
+    cache: &'a SymbolsCache,
+    parent_id: FileHandleU64,
+    name: EntryName<'a>,
+}
+
+impl VacantHandle<'_> {
     pub(super) fn insert(self) -> FileHandleU64 {
         self.cache.insert_child(self.parent_id, self.name)
     }
@@ -186,18 +217,19 @@ impl State {
         self.children.get(&(parent, symbol)).copied()
     }
 
-    fn path<'a>(&'a self, root: &Path, mut node: &'a Node) -> PathBuf {
+    fn resolve<'a>(&'a self, root: &Path, id: FileHandleU64, mut node: &'a Node) -> ResolvedPath {
         let mut components = Vec::new();
         while let Some(symbol) = node.symbol {
             components.push(symbol);
             node = self.node(node.parent).expect("parent must exist");
         }
 
+        let depth = components.len();
         let mut path = root.to_path_buf();
         for symbol in components.into_iter().rev() {
             path.push(self.symbols.get(symbol).expect("symbol must exist"));
         }
-        path
+        ResolvedPath { id, path, depth }
     }
 }
 
@@ -231,10 +263,7 @@ impl SymbolsCache {
 
     pub(super) fn resolve(&self, id: FileHandleU64) -> Option<ResolvedPath> {
         let state = self.state.read().expect("lock is poisoned");
-        Some(ResolvedPath {
-            id,
-            path: state.path(&self.root, state.node(id)?),
-        })
+        Some(state.resolve(&self.root, id, state.node(id)?))
     }
 
     #[cfg(test)]
@@ -254,14 +283,21 @@ impl SymbolsCache {
                 if let Some(id) = state.child(dirid, name) {
                     return Some(HandleLookup::Hit(id));
                 }
-                let mut path = state.path(&self.root, state.node(dirid)?);
+                let ResolvedPath {
+                    mut path, depth, ..
+                } = state.resolve(&self.root, dirid, state.node(dirid)?);
                 path.push(name);
-                Some(HandleLookup::Miss(VacantHandle {
-                    cache: self,
-                    parent_id: dirid,
-                    path,
-                    name,
-                }))
+                Some(HandleLookup::Miss {
+                    candidate: CandidatePath {
+                        path,
+                        depth: depth + 1,
+                    },
+                    slot: VacantHandle {
+                        cache: self,
+                        parent_id: dirid,
+                        name,
+                    },
+                })
             }
             LookupName::CurDir | LookupName::ParentDir => {
                 let node = state.node(dirid)?;
@@ -271,7 +307,7 @@ impl SymbolsCache {
                     node.parent
                 };
                 Some(HandleLookup::Relative {
-                    dir_path: state.path(&self.root, node),
+                    dir: state.resolve(&self.root, dirid, node),
                     target,
                 })
             }
