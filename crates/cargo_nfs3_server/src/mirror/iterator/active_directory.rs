@@ -28,7 +28,11 @@ impl<'a> ActiveDirectory<'a> {
                 Err(_) => return NextResult::Err(nfsstat3::NFS3ERR_IO),
             };
             let Some(entry_name) = EntryName::new(&name) else {
-                warn!(?name, directory = %self.dir.path().display(), "skipping invalid directory entry name");
+                warn!(
+                    name = %name.display(),
+                    directory = %self.dir.path().display(),
+                    "skipping invalid directory entry name"
+                );
                 continue;
             };
             let handle = self.fs.cache.get_or_insert(&self.dir, entry_name);
