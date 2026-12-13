@@ -282,6 +282,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "intaglio",
+ "libc",
  "nfs3_server",
  "tempfile",
  "tokio",

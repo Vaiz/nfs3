@@ -551,6 +551,27 @@ pub async fn commit_writes(ctx: &mut TestContext, subdir: PathBuf, subdir_fh: nf
 
     let file_fh = ctx.just_lookup(&subdir_fh, COMMIT_FILE).await.unwrap();
 
+    // The unstable write must be the last write so COMMIT follows deferred data.
+    for (stable, expected) in [
+        (stable_how::DATA_SYNC, stable_how::FILE_SYNC),
+        (stable_how::FILE_SYNC, stable_how::FILE_SYNC),
+        (stable_how::UNSTABLE, stable_how::UNSTABLE),
+    ] {
+        let result = ctx
+            .client
+            .write(&WRITE3args {
+                file: file_fh.clone(),
+                offset: 0,
+                count: u32::try_from(COMMIT_CONTENT.len()).unwrap(),
+                stable,
+                data: Opaque::borrowed(COMMIT_CONTENT.as_bytes()),
+            })
+            .await
+            .expect("write call failed")
+            .unwrap();
+        assert_eq!(result.committed, expected);
+    }
+
     let commit_res = ctx
         .client
         .commit(&COMMIT3args {
