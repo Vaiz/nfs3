@@ -1,4 +1,5 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -7,39 +8,74 @@ use nfs3_server::vfs::FileHandleU64;
 
 use super::DirectoryCursor;
 
-const RETENTION: Duration = Duration::from_secs(60);
-const MAX_PER_DIRECTORY: usize = 20;
+#[cfg(test)]
+mod tests;
 
-type IdleCursors = VecDeque<(Instant, DirectoryCursor)>;
+const RETENTION: Duration = Duration::from_secs(60);
+const MAX_PER_DIRECTORY: NonZeroUsize = NonZeroUsize::new(20).expect("nonzero");
+const MAX_TOTAL: NonZeroUsize = NonZeroUsize::new(256).expect("nonzero");
+
+#[derive(Debug)]
+struct IdleCursor {
+    cached_at: Instant,
+    dir: FileHandleU64,
+    cursor: DirectoryCursor,
+}
+
+#[derive(Debug, Default)]
+struct CacheState {
+    idle: VecDeque<IdleCursor>,
+}
+
+impl CacheState {
+    fn drain_expired(&mut self, now: Instant, retention: Duration, removed: &mut Vec<IdleCursor>) {
+        let expired = self
+            .idle
+            .partition_point(|entry| now.saturating_duration_since(entry.cached_at) > retention);
+        removed.extend(self.idle.drain(..expired));
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct IteratorCache {
-    idle: Mutex<HashMap<FileHandleU64, IdleCursors>>,
+    state: Arc<Mutex<CacheState>>,
     next_cookie: AtomicU64,
+    retention: Duration,
+    max_per_directory: NonZeroUsize,
+    max_total: NonZeroUsize,
 }
 
 impl IteratorCache {
-    pub(super) fn new() -> Arc<Self> {
-        let cache = Arc::new(Self {
-            idle: Mutex::default(),
-            next_cookie: AtomicU64::new(1),
-        });
-        let weak = Arc::downgrade(&cache);
+    pub(super) fn new() -> Self {
+        Self::with_limits(RETENTION, MAX_PER_DIRECTORY, MAX_TOTAL)
+    }
+
+    fn with_limits(
+        retention: Duration,
+        max_per_directory: NonZeroUsize,
+        max_total: NonZeroUsize,
+    ) -> Self {
+        let state: Arc<Mutex<CacheState>> = Arc::default();
+        let weak = Arc::downgrade(&state);
+        let interval = (retention / 2).max(Duration::from_millis(1));
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                let Some(cache) = weak.upgrade() else { break };
-                cache
-                    .idle
-                    .lock()
-                    .expect("lock is poisoned")
-                    .retain(|_, cursors| {
-                        cursors.retain(|(at, _)| at.elapsed() <= RETENTION);
-                        !cursors.is_empty()
-                    });
+                tokio::time::sleep(interval).await;
+                let Some(state) = weak.upgrade() else { break };
+                let mut removed = Vec::new();
+                {
+                    let mut state = state.lock().expect("lock is poisoned");
+                    state.drain_expired(Instant::now(), retention, &mut removed);
+                }
             }
         });
-        cache
+        Self {
+            state,
+            next_cookie: AtomicU64::new(1),
+            retention,
+            max_per_directory,
+            max_total,
+        }
     }
 
     pub(super) fn next_cookie(&self) -> u64 {
@@ -48,20 +84,45 @@ impl IteratorCache {
     }
 
     pub(super) fn take(&self, dir: FileHandleU64, cookie: u64) -> Option<DirectoryCursor> {
-        let mut idle = self.idle.lock().expect("lock is poisoned");
-        let cursors = idle.get_mut(&dir)?;
-        let i = cursors
-            .iter()
-            .position(|(at, cursor)| at.elapsed() <= RETENTION && cursor.accepts(cookie))?;
-        cursors.remove(i).map(|(_, cursor)| cursor)
+        let mut removed = Vec::new();
+        let mut cursor = {
+            let mut state = self.state.lock().expect("lock is poisoned");
+            state.drain_expired(Instant::now(), self.retention, &mut removed);
+            state
+                .idle
+                .iter()
+                .position(|entry| entry.dir == dir && entry.cursor.accepts(cookie))
+                .and_then(|index| state.idle.remove(index))
+                .map(|entry| entry.cursor)?
+        };
+        cursor.resume_at(cookie);
+        Some(cursor)
     }
 
     pub(super) fn put(&self, dir: FileHandleU64, cursor: DirectoryCursor) {
-        let mut idle = self.idle.lock().expect("lock is poisoned");
-        let cursors = idle.entry(dir).or_default();
-        if cursors.len() == MAX_PER_DIRECTORY {
-            cursors.pop_front();
+        let mut removed = Vec::new();
+        {
+            let mut state = self.state.lock().expect("lock is poisoned");
+            let now = Instant::now();
+            state.drain_expired(now, self.retention, &mut removed);
+            let mut same_dir = state
+                .idle
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.dir == dir);
+            if let Some((oldest, _)) = same_dir.next()
+                && same_dir.count() + 1 == self.max_per_directory.get()
+            {
+                removed.extend(state.idle.remove(oldest));
+            }
+            if state.idle.len() == self.max_total.get() {
+                removed.extend(state.idle.pop_front());
+            }
+            state.idle.push_back(IdleCursor {
+                cached_at: now,
+                dir,
+                cursor,
+            });
         }
-        cursors.push_back((Instant::now(), cursor));
     }
 }
