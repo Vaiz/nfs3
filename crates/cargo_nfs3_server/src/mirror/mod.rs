@@ -31,7 +31,7 @@ use nfs3_server::vfs::{
     VFSCapabilities,
 };
 use open_file::{FileOpen, OpenFile, WriteSync};
-use symbols_cache::SymbolsCache;
+use symbols_cache::{EntryName, HandleLookup, LookupName, ResolvedPath, SymbolsCache};
 use tokio::fs::DirBuilder;
 use tracing::debug;
 
@@ -39,7 +39,6 @@ use crate::string_ext::{FromOsString, IntoOsString};
 
 #[derive(Debug)]
 pub struct Fs {
-    root: PathBuf,
     cache: SymbolsCache,
     file_cache: FileCache,
     iterator_cache: Arc<IteratorCache>,
@@ -47,20 +46,24 @@ pub struct Fs {
 
 impl Fs {
     pub fn new(root: impl AsRef<Path>) -> Self {
-        let root = root.as_ref().to_path_buf();
-        let cache = SymbolsCache::new(root.clone());
-
+        let root = root.as_ref();
+        let root = std::fs::canonicalize(root).unwrap_or_else(|error| {
+            debug!(path = %root.display(), %error, "could not canonicalize export root");
+            root.to_path_buf()
+        });
         Self {
-            root,
-            cache,
+            cache: SymbolsCache::new(root),
             file_cache: FileCache::new(),
             iterator_cache: IteratorCache::new(),
         }
     }
 
     fn path(&self, id: FileHandleU64) -> Result<PathBuf, nfsstat3> {
-        let relative_path = self.cache.handle_to_path(id)?;
-        Ok(self.root.join(relative_path))
+        self.resolve(id).map(ResolvedPath::into_path)
+    }
+
+    fn resolve(&self, id: FileHandleU64) -> Result<ResolvedPath, nfsstat3> {
+        self.cache.resolve(id).ok_or(nfsstat3::NFS3ERR_BADHANDLE)
     }
 
     async fn get_or_create_iterator(
@@ -68,29 +71,29 @@ impl Fs {
         dirid: FileHandleU64,
         cookie: u64,
     ) -> Result<CachedIterator<'_>, nfsstat3> {
-        let dir_path = self.path(dirid)?;
+        let dir = self.resolve(dirid)?;
         let cursor = if cookie == 0 {
-            let metadata = tokio::fs::symlink_metadata(&dir_path)
+            let metadata = tokio::fs::symlink_metadata(dir.path())
                 .await
                 .map_err(|_io_error| nfsstat3::NFS3ERR_NOENT)?;
             if !metadata.is_dir() {
                 return Err(nfsstat3::NFS3ERR_NOTDIR);
             }
-            let read_dir = tokio::fs::read_dir(&dir_path)
+            let read_dir = tokio::fs::read_dir(dir.path())
                 .await
                 .map_err(|_io_error| nfsstat3::NFS3ERR_IO)?;
             DirectoryCursor::new(read_dir)
         } else {
             self.iterator_cache.take(dirid, cookie).ok_or_else(|| {
                 debug!(
-                    directory = %dir_path.display(),
+                    directory = %dir.path().display(),
                     cookie,
                     "No cached directory cursor, returning BAD_COOKIE"
                 );
                 nfsstat3::NFS3ERR_BAD_COOKIE
             })?
         };
-        Ok(CachedIterator::new(self, dirid, dir_path, cursor, cookie))
+        Ok(CachedIterator::new(self, dir, cursor, cookie))
     }
 }
 
@@ -101,17 +104,28 @@ impl NfsReadFileSystem for Fs {
         SymbolsCache::ROOT_ID
     }
 
-    #[allow(
-        unknown_lints, // TODO: Remove once CI uses Rust 1.98 or newer.
-        clippy::unused_async_trait_impl,
-        reason = "Dropping an unpolled lookup must not touch the backing filesystem or populate the cache"
-    )]
+    /// A cached name keeps its handle even while absent; hits do not check disk.
     async fn lookup(
         &self,
         dirid: &Self::Handle,
         filename: &filename3<'_>,
     ) -> Result<Self::Handle, nfsstat3> {
-        self.cache.lookup_by_id(*dirid, filename.as_os_str(), true)
+        let name = LookupName::parse(filename.as_os_str()).ok_or(nfsstat3::NFS3ERR_NOENT)?;
+        match self
+            .cache
+            .lookup(*dirid, name)
+            .ok_or(nfsstat3::NFS3ERR_BADHANDLE)?
+        {
+            HandleLookup::Hit(id) => Ok(id),
+            HandleLookup::Relative { dir_path, target } => {
+                ensure_directory(&dir_path).await?;
+                Ok(target)
+            }
+            HandleLookup::Miss(slot) => {
+                verify_entry_exists(slot.path()).await?;
+                Ok(slot.insert())
+            }
+        }
     }
 
     async fn getattr(&self, id: &Self::Handle) -> Result<fattr3, nfsstat3> {
@@ -183,6 +197,25 @@ impl NfsReadFileSystem for Fs {
             }
         }
     }
+}
+
+async fn ensure_directory(dir_path: &Path) -> Result<(), nfsstat3> {
+    match tokio::fs::symlink_metadata(dir_path).await {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(nfsstat3::NFS3ERR_NOTDIR),
+        Err(err) if err.kind() == ErrorKind::NotFound => Err(nfsstat3::NFS3ERR_BADHANDLE),
+        Err(err) => Err(map_io_error(err)),
+    }
+}
+
+async fn verify_entry_exists(path: &Path) -> Result<(), nfsstat3> {
+    if let Some(parent) = path.parent() {
+        ensure_directory(parent).await?;
+    }
+    tokio::fs::symlink_metadata(path)
+        .await
+        .map(|_| ())
+        .map_err(map_io_error)
 }
 
 #[expect(
@@ -273,8 +306,9 @@ impl NfsFileSystem for Fs {
         filename: &filename3<'_>,
         attr: sattr3,
     ) -> Result<(Self::Handle, fattr3), nfsstat3> {
-        let dir_path = self.path(*dirid)?;
-        let file_path = dir_path.join(filename.as_os_str());
+        let name = EntryName::new(filename.as_os_str()).ok_or(nfsstat3::NFS3ERR_INVAL)?;
+        let dir = self.resolve(*dirid)?;
+        let file_path = dir.join(name);
 
         let size = match attr.size {
             set_size3::Some(size) => Some(size),
@@ -292,10 +326,7 @@ impl NfsFileSystem for Fs {
         }
         .map_err(map_io_error)?;
 
-        // Register the file in the cache
-        let file_id = self
-            .cache
-            .lookup_by_id(*dirid, filename.as_os_str(), true)?;
+        let file_id = self.cache.get_or_insert(&dir, name);
 
         let fattr = self
             .setattr(
@@ -315,8 +346,9 @@ impl NfsFileSystem for Fs {
         filename: &filename3<'_>,
         _createverf: createverf3,
     ) -> Result<Self::Handle, nfsstat3> {
-        let dir_path = self.path(*dirid)?;
-        let file_path = dir_path.join(filename.as_os_str());
+        let name = EntryName::new(filename.as_os_str()).ok_or(nfsstat3::NFS3ERR_INVAL)?;
+        let dir = self.resolve(*dirid)?;
+        let file_path = dir.join(name);
 
         self.file_cache
             .with_replaced_path(file_path, |file_path| async move {
@@ -330,12 +362,7 @@ impl NfsFileSystem for Fs {
             .await
             .map_err(map_io_error)?;
 
-        // Register the file in the cache
-        let file_id = self
-            .cache
-            .lookup_by_id(*dirid, filename.as_os_str(), true)?;
-
-        Ok(file_id)
+        Ok(self.cache.get_or_insert(&dir, name))
     }
 
     async fn mkdir(
@@ -344,8 +371,9 @@ impl NfsFileSystem for Fs {
         dirname: &filename3<'_>,
         attr: sattr3,
     ) -> Result<(Self::Handle, fattr3), nfsstat3> {
-        let dir_path = self.path(*dirid)?;
-        let new_dir_path = dir_path.join(dirname.as_os_str());
+        let name = EntryName::new(dirname.as_os_str()).ok_or(nfsstat3::NFS3ERR_INVAL)?;
+        let dir = self.resolve(*dirid)?;
+        let new_dir_path = dir.join(name);
 
         let builder = DirBuilder::new();
         #[cfg(unix)]
@@ -370,16 +398,16 @@ impl NfsFileSystem for Fs {
         };
         path_setattr(&new_dir_path, &attr).await?;
 
-        // Register the directory in the cache
-        let new_dir_id = self.cache.lookup_by_id(*dirid, dirname.as_os_str(), true)?;
+        let new_dir_id = self.cache.get_or_insert(&dir, name);
 
         let fattr = self.getattr(&new_dir_id).await?;
         Ok((new_dir_id, fattr))
     }
 
     async fn remove(&self, dirid: &Self::Handle, filename: &filename3<'_>) -> Result<(), nfsstat3> {
+        let name = EntryName::new(filename.as_os_str()).ok_or(nfsstat3::NFS3ERR_INVAL)?;
         let dir_path = self.path(*dirid)?;
-        let file_path = dir_path.join(filename.as_os_str());
+        let file_path = dir_path.join(name);
 
         self.file_cache
             .with_replaced_path(file_path, |file_path| async move {
@@ -401,13 +429,8 @@ impl NfsFileSystem for Fs {
         to_dirid: &Self::Handle,
         to_filename: &filename3<'a>,
     ) -> Result<(), nfsstat3> {
-        // Validate filenames - "." and ".." are not allowed
-        let from_name = from_filename.as_os_str();
-        let to_name = to_filename.as_os_str();
-
-        if from_name == "." || from_name == ".." || to_name == "." || to_name == ".." {
-            return Err(nfsstat3::NFS3ERR_INVAL);
-        }
+        let from_name = EntryName::new(from_filename.as_os_str()).ok_or(nfsstat3::NFS3ERR_INVAL)?;
+        let to_name = EntryName::new(to_filename.as_os_str()).ok_or(nfsstat3::NFS3ERR_INVAL)?;
 
         let from_dir_path = self.path(*from_dirid)?;
         let from_path = from_dir_path.join(from_name);
@@ -416,7 +439,7 @@ impl NfsFileSystem for Fs {
         let to_path = to_dir_path.join(to_name);
 
         // Check if source and target are the same (no-op)
-        if from_dirid == to_dirid && from_filename == to_filename {
+        if from_dirid == to_dirid && from_name == to_name {
             return Ok(());
         }
 
@@ -444,14 +467,6 @@ impl NfsFileSystem for Fs {
             })
             .await?;
 
-        // Invalidate cache entries
-        let _ = self
-            .cache
-            .lookup_by_id(*from_dirid, from_filename.as_os_str(), false);
-        let _ = self
-            .cache
-            .lookup_by_id(*to_dirid, to_filename.as_os_str(), false);
-
         Ok(())
     }
 
@@ -462,8 +477,9 @@ impl NfsFileSystem for Fs {
         symlink: &nfspath3<'a>,
         attr: &sattr3,
     ) -> Result<(Self::Handle, fattr3), nfsstat3> {
-        let dir_path = self.path(*dirid)?;
-        let link_path = dir_path.join(linkname.as_os_str());
+        let name = EntryName::new(linkname.as_os_str()).ok_or(nfsstat3::NFS3ERR_INVAL)?;
+        let dir = self.resolve(*dirid)?;
+        let link_path = dir.join(name);
         let target_path = symlink.0.as_os_str().to_os_string();
 
         #[cfg(unix)]
@@ -475,10 +491,7 @@ impl NfsFileSystem for Fs {
             .await
             .map_err(map_io_error)?;
 
-        // Register the symlink in the cache
-        let link_id = self
-            .cache
-            .lookup_by_id(*dirid, linkname.as_os_str(), true)?;
+        let link_id = self.cache.get_or_insert(&dir, name);
 
         // Apply attributes if specified (mode, uid, gid)
         if !matches!(attr.mode, set_mode3::None)

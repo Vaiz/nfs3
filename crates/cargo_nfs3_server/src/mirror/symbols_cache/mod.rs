@@ -1,148 +1,306 @@
-mod path;
-mod table;
+#[cfg(test)]
+mod tests;
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use nfs3_server::nfs3_types::nfs3::nfsstat3;
+use intaglio::Symbol;
+use intaglio::osstr::SymbolTable;
 use nfs3_server::vfs::FileHandleU64;
-use path::SymbolsPath;
-use table::SymbolsTable;
 
 use crate::threshold_logger::ThresholdLogger;
 
-#[derive(Debug)]
-struct SymbolsCacheInner {
-    symbols: SymbolsTable,
-    path_to_id: HashMap<SymbolsPath, FileHandleU64>,
-    id_to_path: HashMap<FileHandleU64, SymbolsPath>,
-    next_id: AtomicU64,
+/// An entry name validated as a single path component.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct EntryName<'a>(&'a OsStr);
 
-    symbols_logger: ThresholdLogger,
-    path_to_id_logger: ThresholdLogger,
+impl<'a> EntryName<'a> {
+    pub(super) fn new(name: &'a OsStr) -> Option<Self> {
+        let bytes = name.as_encoded_bytes();
+        if matches!(bytes, b"" | b"." | b"..")
+            || bytes.iter().any(|&b| matches!(b, b'/' | 0))
+            || !is_valid_platform_name(bytes)
+        {
+            return None;
+        }
+        Some(Self(name))
+    }
 }
 
-impl SymbolsCacheInner {
-    fn lookup(
-        &mut self,
-        root: &std::path::Path,
-        parent: &SymbolsPath,
-        name: &OsStr,
-        check_path: bool,
-    ) -> Result<FileHandleU64, nfsstat3> {
-        use std::collections::hash_map::Entry;
+impl AsRef<OsStr> for EntryName<'_> {
+    fn as_ref(&self) -> &OsStr {
+        self.0
+    }
+}
 
-        let inner = self;
-        let symbol = inner.symbols.insert_or_resolve(name.into());
-        inner.symbols_logger.check_and_log(inner.symbols.len());
+impl AsRef<Path> for EntryName<'_> {
+    fn as_ref(&self) -> &Path {
+        Path::new(self.0)
+    }
+}
 
-        let item = parent.join(symbol);
+#[cfg(windows)]
+use is_valid_windows_name as is_valid_platform_name;
 
-        let entry = inner.path_to_id.entry(item);
-        let vacant_entry = match entry {
-            Entry::Occupied(entry) => return Ok(*entry.get()),
-            Entry::Vacant(entry) => entry,
-        };
+#[cfg(not(windows))]
+const fn is_valid_platform_name(_: &[u8]) -> bool {
+    true
+}
 
-        // Entry doesn't exist, need to create it
-        if check_path {
-            let test_path_parent = inner.symbols.resolve_path(parent);
-            let mut test_path = root.join(test_path_parent);
-            if !test_path.exists() {
-                return Err(nfsstat3::NFS3ERR_BADHANDLE);
-            }
-            test_path.push(name);
-            if !test_path.exists() {
-                return Err(nfsstat3::NFS3ERR_NOENT);
-            }
+#[cfg(any(windows, test))]
+fn is_valid_windows_name(bytes: &[u8]) -> bool {
+    if matches!(bytes.last(), Some(b'.' | b' ')) || bytes.iter().any(|&b| matches!(b, b'\\' | b':'))
+    {
+        return false;
+    }
+
+    let stem = bytes.split(|&b| b == b'.').next().unwrap_or_default();
+    ![b"CON", b"PRN", b"AUX", b"NUL"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(*device))
+        && !matches!(stem, [prefix @ .., b'1'..=b'9']
+            if prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT"))
+}
+
+/// A handle and its path, resolved from the same append-only cache.
+#[derive(Debug)]
+pub(super) struct ResolvedPath {
+    id: FileHandleU64,
+    path: PathBuf,
+}
+
+impl ResolvedPath {
+    pub(super) const fn id(&self) -> FileHandleU64 {
+        self.id
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn into_path(self) -> PathBuf {
+        self.path
+    }
+
+    pub(super) fn join(&self, name: EntryName<'_>) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LookupName<'a> {
+    CurDir,
+    ParentDir,
+    Normal(EntryName<'a>),
+}
+
+impl<'a> LookupName<'a> {
+    pub(super) fn parse(name: &'a OsStr) -> Option<Self> {
+        match name.as_encoded_bytes() {
+            b"." => Some(Self::CurDir),
+            b".." => Some(Self::ParentDir),
+            _ => EntryName::new(name).map(Self::Normal),
         }
+    }
+}
 
-        let id = FileHandleU64::new(inner.next_id.fetch_add(1, Ordering::Relaxed));
-        vacant_entry.insert(id);
-        inner.id_to_path.insert(id, parent.join(symbol));
+#[must_use]
+pub(super) enum HandleLookup<'a> {
+    Hit(FileHandleU64),
+    Relative {
+        dir_path: PathBuf,
+        target: FileHandleU64,
+    },
+    Miss(VacantHandle<'a>),
+}
 
-        inner
-            .path_to_id_logger
-            .check_and_log(inner.path_to_id.len());
+/// A cold lookup's candidate. No lock is held while the caller verifies the path.
+#[must_use]
+pub(super) struct VacantHandle<'a> {
+    cache: &'a SymbolsCache,
+    parent_id: FileHandleU64,
+    path: PathBuf,
+    name: EntryName<'a>,
+}
 
-        Ok(id)
+impl VacantHandle<'_> {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn insert(self) -> FileHandleU64 {
+        self.cache.insert_child(self.parent_id, self.name)
     }
 }
 
 #[derive(Debug)]
-pub struct SymbolsCache {
+struct Node {
+    parent: FileHandleU64,
+    symbol: Option<Symbol>,
+}
+
+#[derive(Debug)]
+struct State {
+    entries: Vec<Node>,
+    children: HashMap<(FileHandleU64, Symbol), FileHandleU64>,
+    symbols: SymbolTable,
+    symbols_logger: ThresholdLogger,
+    children_logger: ThresholdLogger,
+}
+
+impl State {
+    fn node(&self, id: FileHandleU64) -> Option<&Node> {
+        self.entries.get(id_to_index(id)?)
+    }
+
+    fn child(&self, parent: FileHandleU64, name: EntryName<'_>) -> Option<FileHandleU64> {
+        let symbol = self.symbols.check_interned(name.as_ref())?;
+        self.children.get(&(parent, symbol)).copied()
+    }
+
+    fn path<'a>(&'a self, root: &Path, mut node: &'a Node) -> PathBuf {
+        let mut components = Vec::new();
+        while let Some(symbol) = node.symbol {
+            components.push(symbol);
+            node = self.node(node.parent).expect("parent must exist");
+        }
+
+        let mut path = root.to_path_buf();
+        for symbol in components.into_iter().rev() {
+            path.push(self.symbols.get(symbol).expect("symbol must exist"));
+        }
+        path
+    }
+}
+
+/// An append-only mapping from validated paths to stable file handles.
+/// Hits deliberately skip filesystem checks so an entry keeps its handle across deletion and
+/// recreation.
+#[derive(Debug)]
+pub(super) struct SymbolsCache {
     root: PathBuf,
-    inner: RwLock<SymbolsCacheInner>,
+    state: RwLock<State>,
 }
 
 impl SymbolsCache {
-    pub const ROOT_ID: FileHandleU64 = FileHandleU64::new(1);
+    pub(super) const ROOT_ID: FileHandleU64 = FileHandleU64::new(1);
 
-    pub fn new(root: PathBuf) -> Self {
-        let root_path = SymbolsPath::new();
-        let mut path_to_id = HashMap::new();
-        let mut id_to_path = HashMap::new();
-
-        // Insert root entry
-        path_to_id.insert(root_path.clone(), Self::ROOT_ID);
-        id_to_path.insert(Self::ROOT_ID, root_path);
-
-        let inner = SymbolsCacheInner {
-            symbols: SymbolsTable::new(),
-            path_to_id,
-            id_to_path,
-            next_id: AtomicU64::new(Self::ROOT_ID.as_u64() + 1),
-            symbols_logger: ThresholdLogger::new("symbols_table"),
-            path_to_id_logger: ThresholdLogger::new("path_to_id_map"),
-        };
-
+    pub(super) fn new(root: PathBuf) -> Self {
         Self {
             root,
-            inner: RwLock::new(inner),
+            state: RwLock::new(State {
+                entries: vec![Node {
+                    parent: Self::ROOT_ID,
+                    symbol: None,
+                }],
+                children: HashMap::new(),
+                symbols: SymbolTable::new(),
+                symbols_logger: ThresholdLogger::new("symbols_table"),
+                children_logger: ThresholdLogger::new("children_map"),
+            }),
         }
     }
 
-    pub fn symbols_path(&self, id: FileHandleU64) -> Result<SymbolsPath, nfsstat3> {
-        let inner = self.inner.read().expect("lock is poisoned");
-        inner
-            .id_to_path
-            .get(&id)
-            .cloned()
-            .ok_or(nfsstat3::NFS3ERR_BADHANDLE)
+    pub(super) fn resolve(&self, id: FileHandleU64) -> Option<ResolvedPath> {
+        let state = self.state.read().expect("lock is poisoned");
+        Some(ResolvedPath {
+            id,
+            path: state.path(&self.root, state.node(id)?),
+        })
     }
 
-    pub fn handle_to_path(&self, id: FileHandleU64) -> Result<PathBuf, nfsstat3> {
-        let inner = self.inner.read().expect("lock is poisoned");
-        let path = inner
-            .id_to_path
-            .get(&id)
-            .ok_or(nfsstat3::NFS3ERR_BADHANDLE)?;
-        Ok(inner.symbols.resolve_path(path))
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        let state = self.state.read().expect("lock is poisoned");
+        state.entries.len() == 1 && state.children.is_empty() && state.symbols.is_empty()
     }
 
-    pub fn lookup_by_id(
+    pub(super) fn lookup<'a>(
+        &'a self,
+        dirid: FileHandleU64,
+        name: LookupName<'a>,
+    ) -> Option<HandleLookup<'a>> {
+        let state = self.state.read().expect("lock is poisoned");
+        match name {
+            LookupName::Normal(name) => {
+                if let Some(id) = state.child(dirid, name) {
+                    return Some(HandleLookup::Hit(id));
+                }
+                let mut path = state.path(&self.root, state.node(dirid)?);
+                path.push(name);
+                Some(HandleLookup::Miss(VacantHandle {
+                    cache: self,
+                    parent_id: dirid,
+                    path,
+                    name,
+                }))
+            }
+            LookupName::CurDir | LookupName::ParentDir => {
+                let node = state.node(dirid)?;
+                let target = if matches!(name, LookupName::CurDir) {
+                    dirid
+                } else {
+                    node.parent
+                };
+                Some(HandleLookup::Relative {
+                    dir_path: state.path(&self.root, node),
+                    target,
+                })
+            }
+        }
+    }
+
+    /// Registers an entry under a parent resolved from this cache.
+    pub(super) fn get_or_insert(
         &self,
-        parent_id: FileHandleU64,
-        name: &OsStr,
-        check_path: bool,
-    ) -> Result<FileHandleU64, nfsstat3> {
-        let parent = self.symbols_path(parent_id)?;
-        self.lookup(&parent, name, check_path)
+        parent: &ResolvedPath,
+        name: EntryName<'_>,
+    ) -> FileHandleU64 {
+        let state = self.state.read().expect("lock is poisoned");
+        if let Some(id) = state.child(parent.id, name) {
+            return id;
+        }
+        drop(state);
+        self.insert_child(parent.id, name)
     }
 
-    /// To avoid cache thrashing, we only insert the new entry if object exists
-    pub fn lookup(
-        &self,
-        parent: &SymbolsPath,
-        name: &OsStr,
-        check_path: bool,
-    ) -> Result<FileHandleU64, nfsstat3> {
-        self.inner
-            .write()
-            .expect("lock is poisoned")
-            .lookup(&self.root, parent, name, check_path)
+    // Callers have already validated the parent, and entries are never removed.
+    fn insert_child(&self, parent: FileHandleU64, name: EntryName<'_>) -> FileHandleU64 {
+        let mut state = self.state.write().expect("lock is poisoned");
+        debug_assert!(state.node(parent).is_some());
+        let name: &OsStr = name.as_ref();
+        let symbol = if let Some(symbol) = state.symbols.check_interned(name) {
+            if let Some(&id) = state.children.get(&(parent, symbol)) {
+                return id;
+            }
+            symbol
+        } else {
+            let symbol = state
+                .symbols
+                .intern(name.to_os_string())
+                .expect("symbols table full");
+            state.symbols_logger.check_and_log(state.symbols.len());
+            symbol
+        };
+
+        let id = index_to_id(state.entries.len());
+        state.entries.push(Node {
+            parent,
+            symbol: Some(symbol),
+        });
+        state.children.insert((parent, symbol), id);
+        state.children_logger.check_and_log(state.children.len());
+        id
     }
+}
+
+fn id_to_index(id: FileHandleU64) -> Option<usize> {
+    usize::try_from(id.as_u64().checked_sub(1)?).ok()
+}
+
+const fn index_to_id(index: usize) -> FileHandleU64 {
+    const _: () = assert!(usize::BITS <= u64::BITS);
+    FileHandleU64::new(index as u64 + 1)
 }

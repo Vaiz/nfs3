@@ -18,6 +18,235 @@ async fn create_test_fs_with_files(files: &[&str]) -> (tempfile::TempDir, Fs, Fi
     (temp_dir, fs, root_handle)
 }
 
+#[tokio::test]
+async fn missing_lookup_does_not_populate_cache() {
+    let (_dir, fs, root) = create_test_fs_with_files(&[]).await;
+    let missing = filename3::from(b"missing".as_slice());
+    assert_eq!(
+        fs.lookup(&root, &missing).await,
+        Err(nfsstat3::NFS3ERR_NOENT)
+    );
+    assert!(fs.cache.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn creates_and_cold_looks_up_dangling_symlinks() {
+    let (dir, fs, root) = create_test_fs_with_files(&[]).await;
+    let link = filename3::from(b"link".as_slice());
+    let target = nfspath3::from(b"absent".as_slice());
+    let (id, _) = fs
+        .symlink(&root, &link, &target, &sattr3::default())
+        .await
+        .expect("create dangling symlink");
+    assert_eq!(fs.lookup(&root, &link).await, Ok(id));
+
+    let cold = Fs::new(dir.path());
+    let cold_id = cold
+        .lookup(&cold.root_dir(), &link)
+        .await
+        .expect("look up dangling symlink without cached handle");
+    assert_eq!(
+        cold.readlink(&cold_id)
+            .await
+            .expect("read dangling symlink")
+            .as_ref(),
+        target.as_ref()
+    );
+}
+
+#[tokio::test]
+async fn lookup_relative_names_requires_an_existing_directory() {
+    let (dir, fs, root) = create_test_fs_with_files(&["file"]).await;
+    let dot = filename3::from(b".".as_slice());
+    let dotdot = filename3::from(b"..".as_slice());
+    let child = filename3::from(b"child".as_slice());
+    let subdir = filename3::from(b"subdir".as_slice());
+    let (subdir_id, _) = fs
+        .mkdir(&root, &subdir, sattr3::default())
+        .await
+        .expect("create subdir");
+    assert_eq!(fs.lookup(&subdir_id, &dot).await, Ok(subdir_id));
+    assert_eq!(fs.lookup(&subdir_id, &dotdot).await, Ok(root));
+    assert_eq!(fs.lookup(&root, &dotdot).await, Ok(root));
+
+    let file = fs
+        .lookup(&root, &filename3::from(b"file".as_slice()))
+        .await
+        .expect("lookup file");
+    for name in [&dot, &dotdot, &child] {
+        assert_eq!(fs.lookup(&file, name).await, Err(nfsstat3::NFS3ERR_NOTDIR));
+    }
+
+    fs::remove_dir(dir.path().join("subdir"))
+        .await
+        .expect("remove subdir");
+    for name in [&dot, &child] {
+        assert_eq!(
+            fs.lookup(&subdir_id, name).await,
+            Err(nfsstat3::NFS3ERR_BADHANDLE)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lookup_does_not_follow_directory_symlink_as_parent() {
+    let (dir, fs, root) = create_test_fs_with_files(&[]).await;
+    fs::create_dir(dir.path().join("real"))
+        .await
+        .expect("create target directory");
+    fs::write(dir.path().join("real/child"), b"content")
+        .await
+        .expect("create target child");
+    fs::symlink("real", dir.path().join("link"))
+        .await
+        .expect("create directory symlink");
+    let id = fs
+        .lookup(&root, &filename3::from(b"link".as_slice()))
+        .await
+        .expect("lookup directory symlink");
+    for name in [b".".as_slice(), b"child"] {
+        assert_eq!(
+            fs.lookup(&id, &filename3::from(name)).await,
+            Err(nfsstat3::NFS3ERR_NOTDIR)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_export_root_resolves_once_while_inner_symlinks_stay_rejected() {
+    use nfs3_server::nfs3_types::nfs3::ftype3;
+
+    let temp = tempdir().expect("create temporary directory");
+    let export = temp.path().join("export");
+    fs::create_dir_all(export.join("real"))
+        .await
+        .expect("create export directories");
+    fs::write(export.join("child"), b"content")
+        .await
+        .expect("create export child");
+    fs::write(export.join("real/nested"), b"content")
+        .await
+        .expect("create nested child");
+    fs::symlink("real", export.join("inner_link"))
+        .await
+        .expect("create inner symlink");
+    let export_link = temp.path().join("export_link");
+    fs::symlink("export", &export_link)
+        .await
+        .expect("create export symlink");
+    let mut with_slash = export_link.clone().into_os_string();
+    with_slash.push("/");
+    let mirrors = [Fs::new(&export_link), Fs::new(PathBuf::from(with_slash))];
+    fs::remove_file(&export_link)
+        .await
+        .expect("remove configured symlink after initialization");
+
+    let child = filename3::from(b"child".as_slice());
+    let dot = filename3::from(b".".as_slice());
+    let dotdot = filename3::from(b"..".as_slice());
+    let nested = filename3::from(b"nested".as_slice());
+    let inner_link = filename3::from(b"inner_link".as_slice());
+    for mirror in mirrors {
+        let root = mirror.root_dir();
+        let id = mirror.lookup(&root, &child).await.expect("cold lookup");
+        assert_eq!(mirror.lookup(&root, &dot).await, Ok(root));
+        assert_eq!(mirror.lookup(&root, &dotdot).await, Ok(root));
+        assert_eq!(
+            mirror.getattr(&root).await.expect("export metadata").type_,
+            ftype3::NF3DIR
+        );
+        let mut entries = mirror
+            .readdir(&root, 0)
+            .await
+            .expect("open export directory");
+        loop {
+            match entries.next().await {
+                NextResult::Ok(entry) if entry.name == child => {
+                    assert_eq!(entry.fileid, id.as_u64());
+                    break;
+                }
+                NextResult::Ok(_) => {}
+                NextResult::Eof => panic!("expected child in export directory"),
+                NextResult::Err(error) => panic!("failed to list export directory: {error:?}"),
+            }
+        }
+
+        let inner_id = mirror
+            .lookup(&root, &inner_link)
+            .await
+            .expect("find inner symlink");
+        for name in [&dot, &nested] {
+            assert_eq!(
+                mirror.lookup(&inner_id, name).await,
+                Err(nfsstat3::NFS3ERR_NOTDIR)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn rejects_path_escape_names_at_every_entry_point() {
+    let (_dir, fs, root) = create_test_fs_with_files(&["file"]).await;
+    let valid = filename3::from(b"file".as_slice());
+    let target = nfspath3::from(b"target".as_slice());
+    for bytes in [b"/tmp/x".as_slice(), b"a/b"] {
+        let invalid = filename3::from(bytes);
+        assert_eq!(
+            fs.lookup(&root, &invalid).await,
+            Err(nfsstat3::NFS3ERR_NOENT)
+        );
+        assert!(matches!(
+            fs.create(&root, &invalid, sattr3::default()).await,
+            Err(nfsstat3::NFS3ERR_INVAL)
+        ));
+        assert_eq!(
+            fs.create_exclusive(&root, &invalid, createverf3([0; 8]))
+                .await,
+            Err(nfsstat3::NFS3ERR_INVAL)
+        );
+        assert!(matches!(
+            fs.mkdir(&root, &invalid, sattr3::default()).await,
+            Err(nfsstat3::NFS3ERR_INVAL)
+        ));
+        assert!(matches!(
+            fs.symlink(&root, &invalid, &target, &sattr3::default())
+                .await,
+            Err(nfsstat3::NFS3ERR_INVAL)
+        ));
+        assert_eq!(
+            fs.remove(&root, &invalid).await,
+            Err(nfsstat3::NFS3ERR_INVAL)
+        );
+        assert_eq!(
+            fs.rename(&root, &valid, &root, &invalid).await,
+            Err(nfsstat3::NFS3ERR_INVAL)
+        );
+        assert_eq!(
+            fs.rename(&root, &invalid, &root, &valid).await,
+            Err(nfsstat3::NFS3ERR_INVAL)
+        );
+    }
+    assert!(fs.cache.is_empty());
+}
+
+#[tokio::test]
+async fn rename_of_uncached_paths_does_not_allocate_handles() {
+    let (_dir, fs, root) = create_test_fs_with_files(&["from"]).await;
+    let from = filename3::from(b"from".as_slice());
+    let to = filename3::from(b"to".as_slice());
+    assert_eq!(fs.rename(&root, &from, &root, &to).await, Ok(()));
+    assert!(fs.cache.is_empty());
+    assert_eq!(fs.lookup(&root, &from).await, Err(nfsstat3::NFS3ERR_NOENT));
+    let id = fs.lookup(&root, &to).await.expect("look up destination");
+    assert_eq!(
+        fs.path(id),
+        Ok(fs.path(root).expect("root path").join("to"))
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn fifo_operations_leave_the_mirror_available() {
@@ -288,7 +517,8 @@ async fn rename_waits_for_sync_failure_even_if_the_request_is_cancelled() {
 #[tokio::test]
 async fn chained_renames_move_failures_in_order_even_if_the_first_is_cancelled() {
     for cancel in [false, true] {
-        let (dir, fs, root) = create_test_fs_with_files(&["a"]).await;
+        let (_dir, fs, root) = create_test_fs_with_files(&["a"]).await;
+        let root_path = fs.path(root).expect("root path");
         let a = b"a".as_slice().into();
         let b = b"b".as_slice().into();
         let c = b"c".as_slice().into();
@@ -297,8 +527,8 @@ async fn chained_renames_move_failures_in_order_even_if_the_first_is_cancelled()
         let (entered, started) = tokio::sync::oneshot::channel();
         let (release, wait) = tokio::sync::oneshot::channel();
         let mut first = Box::pin(fs.file_cache.with_renamed_paths(
-            dir.path().join("a"),
-            dir.path().join("b"),
+            root_path.join("a"),
+            root_path.join("b"),
             |from, to| async move {
                 tokio::fs::rename(from, to).await?;
                 entered.send(()).unwrap();
@@ -536,10 +766,16 @@ async fn read_after_remove_and_recreate() {
     assert_eq!(fs.read(&handle, 0, 64).await.unwrap().0, b"content"[..]);
 
     fs.remove(&root, &name).await.unwrap();
+    assert_eq!(fs.lookup(&root, &name).await, Ok(handle));
+    assert_eq!(
+        fs.getattr(&handle).await.expect_err("file was removed"),
+        nfsstat3::NFS3ERR_NOENT
+    );
     assert_eq!(fs.read(&handle, 0, 64).await, Err(nfsstat3::NFS3ERR_NOENT));
     fs::write(temp_dir.path().join("file"), b"new")
         .await
         .unwrap();
+    assert_eq!(fs.lookup(&root, &name).await, Ok(handle));
     assert_eq!(fs.read(&handle, 0, 64).await.unwrap().0, b"new"[..]);
 }
 
@@ -991,24 +1227,21 @@ async fn readdir_skips_pending_replay_when_resuming_at_latest_cookie() {
 }
 
 #[tokio::test]
-async fn readdir_discards_cursor_after_entry_lookup_error() {
-    let (dir, fs, root) = create_test_fs_with_files(&["first", "second"]).await;
+async fn readdir_rejects_unknown_handle_without_consuming_cursor() {
+    let (_dir, fs, root) = create_test_fs_with_files(&["first", "second"]).await;
     let mut iter = fs.readdir(&root, 0).await.unwrap();
     let NextResult::Ok(first) = iter.next().await else {
         panic!("expected first entry");
     };
     drop(iter);
 
-    // Use an unknown parent so the next entry's handle lookup fails.
-    let cursor = fs.iterator_cache.take(root, first.cookie).unwrap();
     let unknown = FileHandleU64::new(u64::MAX);
-    let mut iter = CachedIterator::new(&fs, unknown, dir.path().into(), cursor, first.cookie);
     assert!(matches!(
-        ReadDirIterator::next(&mut iter).await,
-        NextResult::Err(nfsstat3::NFS3ERR_BADHANDLE)
+        fs.readdir(&unknown, first.cookie).await,
+        Err(nfsstat3::NFS3ERR_BADHANDLE)
     ));
-    drop(iter);
-    assert!(fs.iterator_cache.take(unknown, first.cookie).is_none());
+    let mut resumed = fs.readdir(&root, first.cookie).await.unwrap();
+    assert!(matches!(resumed.next().await, NextResult::Ok(_)));
 }
 
 #[tokio::test]
