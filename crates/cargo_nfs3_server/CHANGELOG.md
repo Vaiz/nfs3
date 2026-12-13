@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/Vaiz/nfs3/compare/cargo-nfs3-server-v0.3.0...cargo-nfs3-server-v0.3.1) - 2026-12-13
+
+### Fixed
+
+- *(cargo_nfs3_server)* close symlink-parent traversal across mirror operations ([#234](https://github.com/Vaiz/nfs3/pull/234))
+- *(server)* remove impossible error paths ([#225](https://github.com/Vaiz/nfs3/pull/225))
+
+### Other
+
+- *(cargo_nfs3_server)* collapse cold-miss OpenFile blocking hops ([#232](https://github.com/Vaiz/nfs3/pull/232))
+- *(cargo-nfs3-server)* batch readdir I/O and bound iterator cache ([#231](https://github.com/Vaiz/nfs3/pull/231))
+- *(cargo-nfs3-server)* eliminate SymbolsCache write-lock contention and blocking I/O ([#230](https://github.com/Vaiz/nfs3/pull/230))
+- *(cargo-nfs3-server)* honor WRITE stability and implement COMMIT ([#227](https://github.com/Vaiz/nfs3/pull/227))
+- *(cargo-nfs3-server)* cache read-write mirror file handles ([#226](https://github.com/Vaiz/nfs3/pull/226))
+- *(cargo-nfs3-server)* cache read-only mirror file handles ([#223](https://github.com/Vaiz/nfs3/pull/223))
+
 ## [0.3.0](https://github.com/Vaiz/nfs3/compare/cargo-nfs3-server-v0.2.3...cargo-nfs3-server-v0.3.0) - 2026-12-06
 
 ### Changed
