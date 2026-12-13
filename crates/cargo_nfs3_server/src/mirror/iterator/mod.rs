@@ -1,5 +1,4 @@
 use std::mem;
-use std::path::PathBuf;
 
 use nfs3_server::fs_util::metadata_to_fattr3;
 use nfs3_server::vfs::{
@@ -10,7 +9,7 @@ use tracing::debug;
 mod active_directory;
 use active_directory::ActiveDirectory;
 
-use super::{DirectoryCursor, Fs};
+use super::{DirectoryCursor, Fs, ResolvedPath};
 use crate::string_ext::IntoOsString;
 
 #[derive(Debug)]
@@ -36,20 +35,14 @@ impl<'a> MirrorFsIterator<'a> {
 pub(super) struct CachedIterator<'a>(MirrorFsIterator<'a>);
 
 impl<'a> CachedIterator<'a> {
-    pub(super) fn new(
-        fs: &'a Fs,
-        dirid: FileHandleU64,
-        dir_path: PathBuf,
-        cursor: DirectoryCursor,
-        cookie: u64,
-    ) -> Self {
+    pub(super) fn new(fs: &'a Fs, dir: ResolvedPath, cursor: DirectoryCursor, cookie: u64) -> Self {
         // A bounded reply may have read one entry past its last returned cookie.
         let replay = cursor
             .last
             .as_ref()
             .filter(|(before, _)| *before == cookie)
             .map(|(_, entry)| entry.clone());
-        let directory = ActiveDirectory::new(fs, dirid, dir_path, cursor);
+        let directory = ActiveDirectory::new(fs, dir, cursor);
         Self(match replay {
             Some(entry) => MirrorFsIterator::Replay(directory, entry),
             None => MirrorFsIterator::Reading(directory),

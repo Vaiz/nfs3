@@ -91,11 +91,14 @@ async fn lookup_relative_names_requires_an_existing_directory() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn lookup_dot_does_not_follow_directory_symlink() {
+async fn lookup_does_not_follow_directory_symlink_as_parent() {
     let (dir, fs, root) = create_test_fs_with_files(&[]).await;
     fs::create_dir(dir.path().join("real"))
         .await
         .expect("create target directory");
+    fs::write(dir.path().join("real/child"), b"content")
+        .await
+        .expect("create target child");
     fs::symlink("real", dir.path().join("link"))
         .await
         .expect("create directory symlink");
@@ -103,10 +106,12 @@ async fn lookup_dot_does_not_follow_directory_symlink() {
         .lookup(&root, &filename3::from(b"link".as_slice()))
         .await
         .expect("lookup directory symlink");
-    assert_eq!(
-        fs.lookup(&id, &filename3::from(b".".as_slice())).await,
-        Err(nfsstat3::NFS3ERR_NOTDIR)
-    );
+    for name in [b".".as_slice(), b"child"] {
+        assert_eq!(
+            fs.lookup(&id, &filename3::from(name)).await,
+            Err(nfsstat3::NFS3ERR_NOTDIR)
+        );
+    }
 }
 
 #[tokio::test]
@@ -684,6 +689,11 @@ async fn read_after_remove_and_recreate() {
     assert_eq!(fs.read(&handle, 0, 64).await.unwrap().0, b"content"[..]);
 
     fs.remove(&root, &name).await.unwrap();
+    assert_eq!(fs.lookup(&root, &name).await, Ok(handle));
+    assert_eq!(
+        fs.getattr(&handle).await.expect_err("file was removed"),
+        nfsstat3::NFS3ERR_NOENT
+    );
     assert_eq!(fs.read(&handle, 0, 64).await, Err(nfsstat3::NFS3ERR_NOENT));
     fs::write(temp_dir.path().join("file"), b"new")
         .await
@@ -1140,24 +1150,21 @@ async fn readdir_skips_pending_replay_when_resuming_at_latest_cookie() {
 }
 
 #[tokio::test]
-async fn readdir_discards_cursor_after_entry_lookup_error() {
-    let (dir, fs, root) = create_test_fs_with_files(&["first", "second"]).await;
+async fn readdir_rejects_unknown_handle_without_consuming_cursor() {
+    let (_dir, fs, root) = create_test_fs_with_files(&["first", "second"]).await;
     let mut iter = fs.readdir(&root, 0).await.unwrap();
     let NextResult::Ok(first) = iter.next().await else {
         panic!("expected first entry");
     };
     drop(iter);
 
-    // Use an unknown parent so the next entry's handle lookup fails.
-    let cursor = fs.iterator_cache.take(root, first.cookie).unwrap();
     let unknown = FileHandleU64::new(u64::MAX);
-    let mut iter = CachedIterator::new(&fs, unknown, dir.path().into(), cursor, first.cookie);
     assert!(matches!(
-        ReadDirIterator::next(&mut iter).await,
-        NextResult::Err(nfsstat3::NFS3ERR_BADHANDLE)
+        fs.readdir(&unknown, first.cookie).await,
+        Err(nfsstat3::NFS3ERR_BADHANDLE)
     ));
-    drop(iter);
-    assert!(fs.iterator_cache.take(unknown, first.cookie).is_none());
+    let mut resumed = fs.readdir(&root, first.cookie).await.unwrap();
+    assert!(matches!(resumed.next().await, NextResult::Ok(_)));
 }
 
 #[tokio::test]

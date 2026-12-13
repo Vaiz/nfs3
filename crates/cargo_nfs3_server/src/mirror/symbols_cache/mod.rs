@@ -12,18 +12,17 @@ use nfs3_server::vfs::FileHandleU64;
 
 use crate::threshold_logger::ThresholdLogger;
 
-/// A single entry name, safe to append to a directory path.
+/// An entry name validated as a single path component.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct EntryName<'a>(&'a OsStr);
 
 impl<'a> EntryName<'a> {
     pub(super) fn new(name: &'a OsStr) -> Option<Self> {
         let bytes = name.as_encoded_bytes();
-        if matches!(bytes, b"" | b"." | b"..") || bytes.iter().any(|&b| matches!(b, b'/' | 0)) {
-            return None;
-        }
-        #[cfg(windows)]
-        if bytes.iter().any(|&b| matches!(b, b'\\' | b':')) {
+        if matches!(bytes, b"" | b"." | b"..")
+            || bytes.iter().any(|&b| matches!(b, b'/' | 0))
+            || !is_valid_platform_name(bytes)
+        {
             return None;
         }
         Some(Self(name))
@@ -39,6 +38,54 @@ impl AsRef<OsStr> for EntryName<'_> {
 impl AsRef<Path> for EntryName<'_> {
     fn as_ref(&self) -> &Path {
         Path::new(self.0)
+    }
+}
+
+#[cfg(windows)]
+use is_valid_windows_name as is_valid_platform_name;
+
+#[cfg(not(windows))]
+const fn is_valid_platform_name(_: &[u8]) -> bool {
+    true
+}
+
+#[cfg(any(windows, test))]
+fn is_valid_windows_name(bytes: &[u8]) -> bool {
+    if matches!(bytes.last(), Some(b'.' | b' ')) || bytes.iter().any(|&b| matches!(b, b'\\' | b':'))
+    {
+        return false;
+    }
+
+    let stem = bytes.split(|&b| b == b'.').next().unwrap_or_default();
+    ![b"CON", b"PRN", b"AUX", b"NUL"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(*device))
+        && !matches!(stem, [prefix @ .., b'1'..=b'9']
+            if prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT"))
+}
+
+/// A handle and its path, resolved from the same append-only cache.
+#[derive(Debug)]
+pub(super) struct ResolvedPath {
+    id: FileHandleU64,
+    path: PathBuf,
+}
+
+impl ResolvedPath {
+    pub(super) const fn id(&self) -> FileHandleU64 {
+        self.id
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn into_path(self) -> PathBuf {
+        self.path
+    }
+
+    pub(super) fn join(&self, name: EntryName<'_>) -> PathBuf {
+        self.path.join(name)
     }
 }
 
@@ -100,7 +147,7 @@ struct State {
     children: HashMap<(FileHandleU64, Symbol), FileHandleU64>,
     symbols: SymbolTable,
     symbols_logger: ThresholdLogger,
-    path_to_id_logger: ThresholdLogger,
+    children_logger: ThresholdLogger,
 }
 
 impl State {
@@ -129,6 +176,8 @@ impl State {
 }
 
 /// An append-only mapping from validated paths to stable file handles.
+/// Hits deliberately skip filesystem checks so an entry keeps its handle across deletion and
+/// recreation.
 #[derive(Debug)]
 pub(super) struct SymbolsCache {
     root: PathBuf,
@@ -149,14 +198,17 @@ impl SymbolsCache {
                 children: HashMap::new(),
                 symbols: SymbolTable::new(),
                 symbols_logger: ThresholdLogger::new("symbols_table"),
-                path_to_id_logger: ThresholdLogger::new("path_to_id_map"),
+                children_logger: ThresholdLogger::new("children_map"),
             }),
         }
     }
 
-    pub(super) fn path(&self, id: FileHandleU64) -> Option<PathBuf> {
+    pub(super) fn resolve(&self, id: FileHandleU64) -> Option<ResolvedPath> {
         let state = self.state.read().expect("lock is poisoned");
-        Some(state.path(&self.root, state.node(id)?))
+        Some(ResolvedPath {
+            id,
+            path: state.path(&self.root, state.node(id)?),
+        })
     }
 
     #[cfg(test)]
@@ -200,23 +252,24 @@ impl SymbolsCache {
         }
     }
 
+    /// Registers an entry under a parent resolved from this cache.
     pub(super) fn get_or_insert(
         &self,
-        parent_id: FileHandleU64,
+        parent: &ResolvedPath,
         name: EntryName<'_>,
-    ) -> Option<FileHandleU64> {
+    ) -> FileHandleU64 {
         let state = self.state.read().expect("lock is poisoned");
-        if let Some(id) = state.child(parent_id, name) {
-            return Some(id);
+        if let Some(id) = state.child(parent.id, name) {
+            return id;
         }
-        state.node(parent_id)?;
         drop(state);
-        Some(self.insert_child(parent_id, name))
+        self.insert_child(parent.id, name)
     }
 
     // Callers have already validated the parent, and entries are never removed.
     fn insert_child(&self, parent: FileHandleU64, name: EntryName<'_>) -> FileHandleU64 {
         let mut state = self.state.write().expect("lock is poisoned");
+        debug_assert!(state.node(parent).is_some());
         let name: &OsStr = name.as_ref();
         let symbol = if let Some(symbol) = state.symbols.check_interned(name) {
             if let Some(&id) = state.children.get(&(parent, symbol)) {
@@ -232,19 +285,22 @@ impl SymbolsCache {
             symbol
         };
 
-        let id = FileHandleU64::new(
-            u64::try_from(state.entries.len()).expect("entry count fits in u64") + 1,
-        );
+        let id = index_to_id(state.entries.len());
         state.entries.push(Node {
             parent,
             symbol: Some(symbol),
         });
         state.children.insert((parent, symbol), id);
-        state.path_to_id_logger.check_and_log(state.children.len());
+        state.children_logger.check_and_log(state.children.len());
         id
     }
 }
 
 fn id_to_index(id: FileHandleU64) -> Option<usize> {
     usize::try_from(id.as_u64().checked_sub(1)?).ok()
+}
+
+const fn index_to_id(index: usize) -> FileHandleU64 {
+    const _: () = assert!(usize::BITS <= u64::BITS);
+    FileHandleU64::new(index as u64 + 1)
 }

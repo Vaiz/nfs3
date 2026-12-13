@@ -21,7 +21,7 @@ fn parses_single_components_and_relative_lookups() {
         LookupName::parse(OsStr::new("..")),
         Some(LookupName::ParentDir)
     ));
-    for valid in ["foo", ".hidden", "..."] {
+    for valid in ["foo", ".hidden"] {
         let name = OsStr::new(valid);
         assert!(
             matches!(LookupName::parse(name), Some(LookupName::Normal(entry)) if AsRef::<OsStr>::as_ref(&entry) == name)
@@ -30,9 +30,16 @@ fn parses_single_components_and_relative_lookups() {
 }
 
 #[test]
-fn handles_platform_specific_separators() {
-    for name in [r"foo\bar", "C:foo", "foo:bar"] {
+fn rejects_windows_aliases_only_on_windows() {
+    for name in [
+        r"foo\bar", "C:foo", "foo:bar", "...", "foo.", "foo ", "CON", "nul.txt", "PrN.txt", "aux",
+        "coM1.txt", "COM9", "LpT1", "LPT9.txt",
+    ] {
+        assert!(!is_valid_windows_name(name.as_bytes()), "{name:?}");
         assert_eq!(EntryName::new(OsStr::new(name)).is_none(), cfg!(windows));
+    }
+    for name in ["COM0", "LPT10", "console.txt", ".hidden", "a..b", "a b"] {
+        assert!(is_valid_windows_name(name.as_bytes()), "{name:?}");
     }
 }
 
@@ -40,26 +47,30 @@ fn handles_platform_specific_separators() {
 fn resolves_nested_hits_and_relative_handles() {
     let root_path = PathBuf::from("export");
     let cache = SymbolsCache::new(root_path.clone());
-    let root = SymbolsCache::ROOT_ID;
+    let root = cache.resolve(SymbolsCache::ROOT_ID).expect("known root");
     let dir_name = EntryName::new(OsStr::new("dir")).expect("valid component");
-    let dir = cache.get_or_insert(root, dir_name).expect("known root");
-    let file_name = EntryName::new(OsStr::new("file")).expect("valid component");
-    let file = cache
-        .get_or_insert(dir, file_name)
+    let dir = cache
+        .resolve(cache.get_or_insert(&root, dir_name))
         .expect("known directory");
-    assert_eq!(cache.path(root).as_deref(), Some(root_path.as_path()));
-    assert_eq!(cache.path(file), Some(root_path.join("dir").join("file")));
+    let file_name = EntryName::new(OsStr::new("file")).expect("valid component");
+    let file = cache.get_or_insert(&dir, file_name);
+    assert_eq!(root.path(), root_path);
+    assert_eq!(
+        cache.resolve(file).map(ResolvedPath::into_path),
+        Some(root_path.join("dir").join("file"))
+    );
     for invalid in [0, u64::MAX] {
-        assert_eq!(cache.path(FileHandleU64::new(invalid)), None);
+        assert!(cache.resolve(FileHandleU64::new(invalid)).is_none());
     }
 
     thread::scope(|scope| {
         let state = cache.state.read().expect("lock is poisoned");
         let (finished, completion) = mpsc::channel();
         let cache = &cache;
+        let dir = &dir;
         scope.spawn(move || {
-            assert!(matches!(cache.lookup(dir, LookupName::Normal(file_name)), Some(HandleLookup::Hit(id)) if id == file));
-            assert_eq!(cache.get_or_insert(dir, file_name), Some(file));
+            assert!(matches!(cache.lookup(dir.id(), LookupName::Normal(file_name)), Some(HandleLookup::Hit(id)) if id == file));
+            assert_eq!(cache.get_or_insert(dir, file_name), file);
             finished.send(()).expect("receiver still connected");
         });
         // Release the guard even on timeout so a regression cannot hang the test.
@@ -69,9 +80,19 @@ fn resolves_nested_hits_and_relative_handles() {
     });
 
     for (id, name, expected, path) in [
-        (dir, LookupName::CurDir, dir, root_path.join("dir")),
-        (dir, LookupName::ParentDir, root, root_path.join("dir")),
-        (root, LookupName::ParentDir, root, root_path),
+        (
+            dir.id(),
+            LookupName::CurDir,
+            dir.id(),
+            root_path.join("dir"),
+        ),
+        (
+            dir.id(),
+            LookupName::ParentDir,
+            root.id(),
+            root_path.join("dir"),
+        ),
+        (root.id(), LookupName::ParentDir, root.id(), root_path),
     ] {
         let Some(HandleLookup::Relative { dir_path, target }) = cache.lookup(id, name) else {
             panic!("expected a relative lookup");
@@ -84,12 +105,12 @@ fn resolves_nested_hits_and_relative_handles() {
 #[test]
 fn concurrent_registration_deduplicates_handles_and_symbols() {
     let cache = SymbolsCache::new(PathBuf::from("export"));
-    let root = SymbolsCache::ROOT_ID;
+    let root = cache.resolve(SymbolsCache::ROOT_ID).expect("known root");
     let name = EntryName::new(OsStr::new("child")).expect("valid component");
-    let Some(HandleLookup::Miss(first)) = cache.lookup(root, LookupName::Normal(name)) else {
+    let Some(HandleLookup::Miss(first)) = cache.lookup(root.id(), LookupName::Normal(name)) else {
         panic!("expected a miss");
     };
-    let Some(HandleLookup::Miss(second)) = cache.lookup(root, LookupName::Normal(name)) else {
+    let Some(HandleLookup::Miss(second)) = cache.lookup(root.id(), LookupName::Normal(name)) else {
         panic!("expected another miss without inserting");
     };
     assert_eq!(first.path(), Path::new("export").join("child"));
@@ -105,7 +126,7 @@ fn concurrent_registration_deduplicates_handles_and_symbols() {
             second.insert()
         });
         start.wait();
-        let observed = cache.get_or_insert(root, name).expect("known root");
+        let observed = cache.get_or_insert(&root, name);
         assert_eq!(first.join().expect("first worker panicked"), observed);
         assert_eq!(second.join().expect("second worker panicked"), observed);
     });
