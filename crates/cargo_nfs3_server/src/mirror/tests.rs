@@ -1192,6 +1192,46 @@ async fn paginated_listings_cross_batch_boundaries() {
 }
 
 #[tokio::test]
+async fn readdirplus_refreshes_remaining_metadata_across_chunks_after_pagination() {
+    let (dir, fs, root) = create_test_fs_with_files(&[]).await;
+    let mut remaining = HashSet::new();
+    for index in 0..70 {
+        let name = format!("file-{index}");
+        std::fs::write(dir.path().join(&name), b"old").unwrap();
+        remaining.insert(name);
+    }
+
+    let mut page = fs.readdirplus(&root, 0).await.unwrap();
+    let mut cookie = 0;
+    for _ in 0..9 {
+        let NextResult::Ok(entry) = page.next().await else {
+            panic!("expected a first-page entry");
+        };
+        assert_eq!(entry.name_attributes.unwrap().size, 3);
+        assert!(remaining.remove(entry.name.as_os_str().to_str().unwrap()));
+        cookie = entry.cookie;
+    }
+    drop(page);
+
+    for name in &remaining {
+        std::fs::write(dir.path().join(name), b"new content").unwrap();
+    }
+
+    let mut resumed = fs.readdirplus(&root, cookie).await.unwrap();
+    loop {
+        match resumed.next().await {
+            NextResult::Ok(entry) => {
+                assert_eq!(entry.name_attributes.unwrap().size, 11);
+                assert!(remaining.remove(entry.name.as_os_str().to_str().unwrap()));
+            }
+            NextResult::Eof => break,
+            NextResult::Err(error) => panic!("READDIRPLUS failed: {error}"),
+        }
+    }
+    assert!(remaining.is_empty());
+}
+
+#[tokio::test]
 async fn readdir_resume_switches_modes_and_refreshes_attributes() {
     let (dir, fs, root) = create_test_fs_with_files(&["one", "two", "three"]).await;
     let mut plus = fs.readdirplus(&root, 0).await.unwrap();

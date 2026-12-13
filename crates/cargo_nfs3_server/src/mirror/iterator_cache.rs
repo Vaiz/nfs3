@@ -85,17 +85,25 @@ impl IteratorCache {
 
     pub(super) fn take(&self, dir: FileHandleU64, cookie: u64) -> Option<DirectoryCursor> {
         let mut removed = Vec::new();
-        let mut cursor = {
+        let found = {
             let mut state = self.state.lock().expect("lock is poisoned");
             state.drain_expired(Instant::now(), self.retention, &mut removed);
-            state
-                .idle
-                .iter()
-                .position(|entry| entry.dir == dir && entry.cursor.accepts(cookie))
-                .and_then(|index| state.idle.remove(index))
-                .map(|entry| entry.cursor)?
+            let found = state.idle.iter().enumerate().find_map(|(index, entry)| {
+                if entry.dir != dir {
+                    return None;
+                }
+                entry
+                    .cursor
+                    .resume_point(cookie)
+                    .map(|point| (index, point))
+            });
+            found.and_then(|(index, point)| {
+                state.idle.remove(index).map(|entry| (entry.cursor, point))
+            })
         };
-        cursor.resume_at(cookie);
+        drop(removed);
+        let (mut cursor, point) = found?;
+        cursor.resume(point);
         Some(cursor)
     }
 

@@ -42,7 +42,7 @@ impl AsRef<Path> for EntryName<'_> {
 }
 
 /// An owned name already validated as a single path component.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct EntryNameBuf(OsString);
 
 impl EntryNameBuf {

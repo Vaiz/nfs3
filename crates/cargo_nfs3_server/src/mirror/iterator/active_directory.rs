@@ -1,13 +1,16 @@
+use std::fs::Metadata;
+
 use nfs3_server::vfs::{DirEntry, NextResult};
 
 use super::{DirectoryCursor, Fs, ListingMode, ResolvedPath};
-use crate::mirror::directory_cursor::{CursorStep, ListedEntry};
+use crate::mirror::directory_cursor::{CursorStep, EntryIdentity};
 use crate::mirror::map_io_error;
 use crate::string_ext::FromOsString;
 
 pub(super) struct YieldedEntry<'a> {
     pub(super) directory: ActiveDirectory<'a>,
-    pub(super) entry: ListedEntry,
+    pub(super) entry: DirEntry,
+    pub(super) metadata: Option<Metadata>,
 }
 
 #[derive(Debug)]
@@ -26,10 +29,9 @@ impl<'a> ActiveDirectory<'a> {
         let Self { fs, dir, cursor } = self;
         let step = cursor
             .next(mode, |name| {
-                let handle = fs.cache.get_or_insert(&dir, name.as_entry_name());
-                DirEntry {
+                let handle = fs.cache.get_or_insert(&dir, name);
+                EntryIdentity {
                     fileid: handle.as_u64(),
-                    name: FromOsString::from_os_string(name.into_os_string()),
                     cookie: fs.iterator_cache.next_cookie(),
                 }
             })
@@ -37,7 +39,12 @@ impl<'a> ActiveDirectory<'a> {
         match step {
             Ok(CursorStep::Entry { cursor, entry }) => NextResult::Ok(YieldedEntry {
                 directory: Self::new(fs, dir, cursor),
-                entry,
+                entry: DirEntry {
+                    fileid: entry.fileid,
+                    name: FromOsString::from_os_string(entry.name),
+                    cookie: entry.cookie,
+                },
+                metadata: entry.metadata,
             }),
             Ok(CursorStep::Eof) => NextResult::Eof,
             Err(error) => NextResult::Err(map_io_error(error)),
