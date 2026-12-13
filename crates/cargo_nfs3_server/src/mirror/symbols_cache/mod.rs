@@ -2,7 +2,7 @@
 mod tests;
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -38,6 +38,32 @@ impl AsRef<OsStr> for EntryName<'_> {
 impl AsRef<Path> for EntryName<'_> {
     fn as_ref(&self) -> &Path {
         Path::new(self.0)
+    }
+}
+
+/// An owned name already validated as a single path component.
+#[derive(Debug, Clone)]
+pub(super) struct EntryNameBuf(OsString);
+
+impl EntryNameBuf {
+    pub(super) fn as_entry_name(&self) -> EntryName<'_> {
+        EntryName(self.0.as_os_str())
+    }
+
+    pub(super) fn into_os_string(self) -> OsString {
+        self.0
+    }
+}
+
+impl TryFrom<OsString> for EntryNameBuf {
+    type Error = OsString;
+
+    fn try_from(name: OsString) -> Result<Self, Self::Error> {
+        if EntryName::new(&name).is_some() {
+            Ok(Self(name))
+        } else {
+            Err(name)
+        }
     }
 }
 

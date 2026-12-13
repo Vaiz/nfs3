@@ -1,4 +1,6 @@
-use nfs3_server::vfs::{NextResult, ReadDirIterator};
+use std::collections::HashSet;
+
+use nfs3_server::vfs::{NextResult, ReadDirIterator, ReadDirPlusIterator};
 use tempfile::tempdir;
 use tokio::fs;
 
@@ -1139,6 +1141,202 @@ async fn write_rejects_symlink_without_modifying_target() {
         std::fs::read(temp_dir.path().join("target")).unwrap(),
         b"content"
     );
+}
+
+#[tokio::test]
+async fn paginated_listings_cross_batch_boundaries() {
+    let (dir, fs, root) = create_test_fs_with_files(&[]).await;
+    let names: Vec<_> = (0..150).map(|index| format!("file-{index}")).collect();
+    for name in &names {
+        std::fs::write(dir.path().join(name), name).unwrap();
+    }
+    let expected: HashSet<_> = names.iter().map(std::ffi::OsStr::new).collect();
+
+    let mut cookie = 0;
+    let mut remaining = expected.clone();
+    'names: loop {
+        let mut page = fs.readdir(&root, cookie).await.unwrap();
+        for _ in 0..23 {
+            match page.next().await {
+                NextResult::Ok(entry) => {
+                    cookie = entry.cookie;
+                    assert!(remaining.remove(entry.name.as_os_str()));
+                }
+                NextResult::Eof => break 'names,
+                NextResult::Err(error) => panic!("READDIR failed: {error}"),
+            }
+        }
+    }
+    assert!(remaining.is_empty());
+
+    let mut cookie = 0;
+    let mut remaining = expected;
+    'plus: loop {
+        let mut page = fs.readdirplus(&root, cookie).await.unwrap();
+        for _ in 0..23 {
+            match page.next().await {
+                NextResult::Ok(entry) => {
+                    cookie = entry.cookie;
+                    let attributes = entry.name_attributes.expect("file attributes");
+                    assert_eq!(attributes.fileid, entry.fileid);
+                    assert_eq!(attributes.size, entry.name.as_os_str().len() as u64);
+                    assert_eq!(entry.name_handle, Some(FileHandleU64::new(entry.fileid)));
+                    assert!(remaining.remove(entry.name.as_os_str()));
+                }
+                NextResult::Eof => break 'plus,
+                NextResult::Err(error) => panic!("READDIRPLUS failed: {error}"),
+            }
+        }
+    }
+    assert!(remaining.is_empty());
+}
+
+#[tokio::test]
+async fn readdirplus_refreshes_remaining_metadata_across_chunks_after_pagination() {
+    let (dir, fs, root) = create_test_fs_with_files(&[]).await;
+    let mut remaining = HashSet::new();
+    for index in 0..70 {
+        let name = format!("file-{index}");
+        std::fs::write(dir.path().join(&name), b"old").unwrap();
+        remaining.insert(name);
+    }
+
+    let mut page = fs.readdirplus(&root, 0).await.unwrap();
+    let mut cookie = 0;
+    for _ in 0..9 {
+        let NextResult::Ok(entry) = page.next().await else {
+            panic!("expected a first-page entry");
+        };
+        assert_eq!(entry.name_attributes.unwrap().size, 3);
+        assert!(remaining.remove(entry.name.as_os_str().to_str().unwrap()));
+        cookie = entry.cookie;
+    }
+    drop(page);
+
+    for name in &remaining {
+        std::fs::write(dir.path().join(name), b"new content").unwrap();
+    }
+
+    let mut resumed = fs.readdirplus(&root, cookie).await.unwrap();
+    loop {
+        match resumed.next().await {
+            NextResult::Ok(entry) => {
+                assert_eq!(entry.name_attributes.unwrap().size, 11);
+                assert!(remaining.remove(entry.name.as_os_str().to_str().unwrap()));
+            }
+            NextResult::Eof => break,
+            NextResult::Err(error) => panic!("READDIRPLUS failed: {error}"),
+        }
+    }
+    assert!(remaining.is_empty());
+}
+
+#[tokio::test]
+async fn readdir_resume_switches_modes_and_refreshes_attributes() {
+    let (dir, fs, root) = create_test_fs_with_files(&["one", "two", "three"]).await;
+    let mut plus = fs.readdirplus(&root, 0).await.unwrap();
+    let NextResult::Ok(first) = plus.next().await else {
+        panic!("expected first entry");
+    };
+    let NextResult::Ok(second) = plus.next().await else {
+        panic!("expected read-ahead entry");
+    };
+    assert_eq!(second.name_attributes.unwrap().size, 7);
+    drop(plus);
+
+    std::fs::write(dir.path().join(second.name.as_os_str()), b"updated size").unwrap();
+    let mut plus = fs.readdirplus(&root, first.cookie).await.unwrap();
+    let NextResult::Ok(refreshed) = plus.next().await else {
+        panic!("expected replayed entry");
+    };
+    assert_eq!(refreshed.cookie, second.cookie);
+    assert_eq!(refreshed.name_attributes.unwrap().size, 12);
+    drop(plus);
+
+    let mut names = fs.readdir(&root, refreshed.cookie).await.unwrap();
+    let NextResult::Ok(third) = names.next().await else {
+        panic!("expected buffered entry");
+    };
+    drop(names);
+
+    let mut plus = fs.readdirplus(&root, second.cookie).await.unwrap();
+    let NextResult::Ok(replayed) = plus.next().await else {
+        panic!("expected cross-mode replayed entry");
+    };
+    assert_eq!(replayed.cookie, third.cookie);
+    assert_eq!(replayed.name, third.name);
+    assert_eq!(replayed.name_attributes.unwrap().size, 7);
+    assert!(matches!(plus.next().await, NextResult::Eof));
+}
+
+#[tokio::test]
+async fn readdirplus_resume_lists_vanished_buffered_entry_without_attributes() {
+    let (dir, fs, root) = create_test_fs_with_files(&["one", "two"]).await;
+    let mut names = fs.readdir(&root, 0).await.unwrap();
+    let NextResult::Ok(first) = names.next().await else {
+        panic!("expected first entry");
+    };
+    drop(names);
+    let vanished = if first.name.as_os_str() == "one" {
+        "two"
+    } else {
+        "one"
+    };
+    std::fs::remove_file(dir.path().join(vanished)).unwrap();
+
+    let mut plus = fs.readdirplus(&root, first.cookie).await.unwrap();
+    let NextResult::Ok(entry) = plus.next().await else {
+        panic!("expected buffered entry");
+    };
+    assert_eq!(entry.name.as_os_str(), vanished);
+    assert!(entry.name_attributes.is_none());
+    assert!(matches!(plus.next().await, NextResult::Eof));
+}
+
+async fn assert_listing_open_error(fs: &Fs, dir: FileHandleU64, status: nfsstat3) {
+    assert_eq!(fs.readdir(&dir, 0).await.err(), Some(status));
+    assert_eq!(fs.readdirplus(&dir, 0).await.err(), Some(status));
+}
+
+#[tokio::test]
+async fn listing_open_maps_file_and_missing_directory_errors() {
+    let (dir, fs, root) = create_test_fs_with_files(&["file"]).await;
+    let file = fs.lookup(&root, &b"file".as_slice().into()).await.unwrap();
+    assert_listing_open_error(&fs, file, nfsstat3::NFS3ERR_NOTDIR).await;
+
+    std::fs::create_dir(dir.path().join("gone")).unwrap();
+    let gone = fs.lookup(&root, &b"gone".as_slice().into()).await.unwrap();
+    std::fs::remove_dir(dir.path().join("gone")).unwrap();
+    assert_listing_open_error(&fs, gone, nfsstat3::NFS3ERR_NOENT).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn listing_open_rejects_directory_symlink() {
+    let (dir, fs, root) = create_test_fs_with_files(&[]).await;
+    std::fs::create_dir(dir.path().join("target")).unwrap();
+    std::os::unix::fs::symlink("target", dir.path().join("link")).unwrap();
+    let link = fs.lookup(&root, &b"link".as_slice().into()).await.unwrap();
+    assert_listing_open_error(&fs, link, nfsstat3::NFS3ERR_NOTDIR).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn listing_open_maps_unreadable_directory_to_access_denied() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, fs, root) = create_test_fs_with_files(&[]).await;
+    let path = dir.path().join("unreadable");
+    std::fs::create_dir(&path).unwrap();
+    let handle = fs
+        .lookup(&root, &b"unreadable".as_slice().into())
+        .await
+        .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&path).is_ok() {
+        return; // Root or equivalent privileges bypass mode bits.
+    }
+    assert_listing_open_error(&fs, handle, nfsstat3::NFS3ERR_ACCES).await;
 }
 
 #[tokio::test]

@@ -1,12 +1,17 @@
-use std::path::Path;
+use std::fs::Metadata;
 
-use nfs3_server::nfs3_types::nfs3::nfsstat3;
 use nfs3_server::vfs::{DirEntry, NextResult};
-use tracing::warn;
 
-use super::{DirectoryCursor, Fs, ResolvedPath};
-use crate::mirror::EntryName;
+use super::{DirectoryCursor, Fs, ListingMode, ResolvedPath};
+use crate::mirror::directory_cursor::{CursorStep, EntryIdentity};
+use crate::mirror::map_io_error;
 use crate::string_ext::FromOsString;
+
+pub(super) struct YieldedEntry<'a> {
+    pub(super) directory: ActiveDirectory<'a>,
+    pub(super) entry: DirEntry,
+    pub(super) metadata: Option<Metadata>,
+}
 
 #[derive(Debug)]
 pub(super) struct ActiveDirectory<'a> {
@@ -20,40 +25,35 @@ impl<'a> ActiveDirectory<'a> {
         Self { fs, dir, cursor }
     }
 
-    pub(super) async fn next(mut self) -> NextResult<(Self, DirEntry)> {
-        loop {
-            let name = match self.cursor.stream.next_entry().await {
-                Ok(Some(entry)) => entry.file_name(),
-                Ok(None) => return NextResult::Eof,
-                Err(_) => return NextResult::Err(nfsstat3::NFS3ERR_IO),
-            };
-            let Some(entry_name) = EntryName::new(&name) else {
-                warn!(
-                    name = %name.display(),
-                    directory = %self.dir.path().display(),
-                    "skipping invalid directory entry name"
-                );
-                continue;
-            };
-            let handle = self.fs.cache.get_or_insert(&self.dir, entry_name);
-            let entry = DirEntry {
-                fileid: handle.as_u64(),
-                name: FromOsString::from_os_string(name),
-                cookie: self.fs.iterator_cache.next_cookie(),
-            };
-            let before = self.cursor.last.as_ref().map_or(0, |(_, last)| last.cookie);
-            self.cursor.last = Some((before, entry.clone()));
-            return NextResult::Ok((self, entry));
+    pub(super) async fn next(self, mode: ListingMode) -> NextResult<YieldedEntry<'a>> {
+        let Self { fs, dir, cursor } = self;
+        let step = cursor
+            .next(mode, |name| {
+                let handle = fs.cache.get_or_insert(&dir, name);
+                EntryIdentity {
+                    fileid: handle.as_u64(),
+                    cookie: fs.iterator_cache.next_cookie(),
+                }
+            })
+            .await;
+        match step {
+            Ok(CursorStep::Entry { cursor, entry }) => NextResult::Ok(YieldedEntry {
+                directory: Self::new(fs, dir, cursor),
+                entry: DirEntry {
+                    fileid: entry.fileid,
+                    name: FromOsString::from_os_string(entry.name),
+                    cookie: entry.cookie,
+                },
+                metadata: entry.metadata,
+            }),
+            Ok(CursorStep::Eof) => NextResult::Eof,
+            Err(error) => NextResult::Err(map_io_error(error)),
         }
     }
 
-    pub(super) fn path(&self) -> &Path {
-        self.dir.path()
-    }
-
     pub(super) fn cache(self) {
-        if self.cursor.last.is_some() {
-            self.fs.iterator_cache.put(self.dir.id(), self.cursor);
+        if let Some(cursor) = self.cursor.into_resumable() {
+            self.fs.iterator_cache.put(self.dir.id(), cursor);
         }
     }
 }

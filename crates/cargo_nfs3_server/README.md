@@ -19,6 +19,11 @@ closes the connection if a record exceeds the cap.
 The CLI serves at most **1 MiB** per NFS READ request, as reported by FSINFO.
 Clients can continue a partial read at the next offset.
 
+Directory exports retain up to **20** idle directory listing cursors per
+directory and **256** total. Continuation cookies expire after **60 seconds**
+of idle time or sooner if their cursors are evicted. A client receiving
+`NFS3ERR_BAD_COOKIE` can restart the listing with cookie zero.
+
 Directory exports cache read-only and read-write handles to regular files.
 A write can upgrade a read-only handle, and writes through it refresh the
 metadata used to validate reuse. On Unix, validation compares device, inode,

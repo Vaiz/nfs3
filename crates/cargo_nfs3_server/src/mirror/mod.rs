@@ -14,10 +14,9 @@ mod tests;
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use bytes::Bytes;
-use directory_cursor::DirectoryCursor;
+use directory_cursor::{DirectoryCursor, ListingMode};
 use file_cache::{FileCache, Lookup};
 use iterator::CachedIterator;
 use iterator_cache::IteratorCache;
@@ -41,7 +40,7 @@ use crate::string_ext::{FromOsString, IntoOsString};
 pub struct Fs {
     cache: SymbolsCache,
     file_cache: FileCache,
-    iterator_cache: Arc<IteratorCache>,
+    iterator_cache: IteratorCache,
 }
 
 impl Fs {
@@ -66,23 +65,17 @@ impl Fs {
         self.cache.resolve(id).ok_or(nfsstat3::NFS3ERR_BADHANDLE)
     }
 
-    async fn get_or_create_iterator(
+    async fn open_directory(
         &self,
         dirid: FileHandleU64,
         cookie: u64,
+        mode: ListingMode,
     ) -> Result<CachedIterator<'_>, nfsstat3> {
         let dir = self.resolve(dirid)?;
         let cursor = if cookie == 0 {
-            let metadata = tokio::fs::symlink_metadata(dir.path())
+            DirectoryCursor::open(dir.path(), mode)
                 .await
-                .map_err(|_io_error| nfsstat3::NFS3ERR_NOENT)?;
-            if !metadata.is_dir() {
-                return Err(nfsstat3::NFS3ERR_NOTDIR);
-            }
-            let read_dir = tokio::fs::read_dir(dir.path())
-                .await
-                .map_err(|_io_error| nfsstat3::NFS3ERR_IO)?;
-            DirectoryCursor::new(read_dir)
+                .map_err(map_io_error)?
         } else {
             self.iterator_cache.take(dirid, cookie).ok_or_else(|| {
                 debug!(
@@ -93,7 +86,7 @@ impl Fs {
                 nfsstat3::NFS3ERR_BAD_COOKIE
             })?
         };
-        Ok(CachedIterator::new(self, dir, cursor, cookie))
+        Ok(CachedIterator::new(self, dir, cursor))
     }
 }
 
@@ -172,7 +165,8 @@ impl NfsReadFileSystem for Fs {
         dirid: &Self::Handle,
         cookie: u64,
     ) -> Result<impl ReadDirIterator, nfsstat3> {
-        self.get_or_create_iterator(*dirid, cookie).await
+        self.open_directory(*dirid, cookie, ListingMode::NamesOnly)
+            .await
     }
 
     async fn readdirplus(
@@ -180,7 +174,8 @@ impl NfsReadFileSystem for Fs {
         dirid: &Self::Handle,
         cookie: u64,
     ) -> Result<impl ReadDirPlusIterator<Self::Handle>, nfsstat3> {
-        self.get_or_create_iterator(*dirid, cookie).await
+        self.open_directory(*dirid, cookie, ListingMode::WithMetadata)
+            .await
     }
 
     async fn readlink(&self, id: &Self::Handle) -> Result<nfspath3<'_>, nfsstat3> {
