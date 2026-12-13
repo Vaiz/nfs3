@@ -1,26 +1,27 @@
 use std::fs::Metadata;
 use std::io;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use nfs3_server::vfs::FileHandleU64;
 use tokio::sync::OwnedRwLockReadGuard;
 
-use super::super::open_file::{ReadChunk, ReadOutcome, WriteOutcome, WriteSync};
-use super::{CacheState, CachedFile, FileCache, OpenFile};
+use super::super::open_file::{
+    FileOpen, OpenFile, PendingSync, ReadChunk, ReadOutcome, WriteOutcome, WriteSync,
+};
+use super::{PublishOutcome, Shared};
 
 /// A completed cached read or a slot to reopen a stale descriptor.
-pub(in crate::mirror) enum HitRead<'a> {
+pub(in crate::mirror) enum HitRead {
     Read(ReadChunk),
-    Stale(VacantEntry<'a>),
+    Stale(VacantEntry),
 }
 
 /// A completed cached write or a slot to reopen a stale descriptor.
-pub(in crate::mirror) enum HitWrite<'a> {
+pub(in crate::mirror) enum HitWrite {
     Written(WrittenFile),
-    Stale(VacantEntry<'a>),
+    Stale(VacantEntry),
 }
 
 /// Metadata and the durability actually used by a write.
@@ -31,47 +32,32 @@ pub(in crate::mirror) struct WrittenFile {
 
 /// A reusable open file or an opportunity to cache a newly opened one.
 #[derive(Debug)]
-pub(in crate::mirror) enum Lookup<'a> {
-    Hit(OccupiedEntry<'a>),
-    Miss(VacantEntry<'a>),
+pub(in crate::mirror) enum Lookup {
+    Hit(OccupiedEntry),
+    Miss(VacantEntry),
 }
 
 /// A cache hit bound to the exact descriptor that was looked up.
 #[derive(Debug)]
-pub(in crate::mirror) struct OccupiedEntry<'a> {
-    pub(super) cache: &'a FileCache,
-    pub(super) handle: FileHandleU64,
+pub(in crate::mirror) struct OccupiedEntry {
+    // The OS descriptor must drop before the mutation gate is released on Windows.
     pub(super) file: OpenFile,
+    pub(super) shared: Arc<Shared>,
+    pub(super) handle: FileHandleU64,
     pub(super) sync_failed: bool,
     pub(super) guard: OwnedRwLockReadGuard<()>,
 }
 
-impl<'a> OccupiedEntry<'a> {
-    /// Borrows the descriptor associated with this hit.
-    #[cfg(test)]
-    pub(in crate::mirror) const fn file(&self) -> &OpenFile {
-        &self.file
-    }
-
-    /// Reports whether a sync failure was known when this entry was obtained.
-    pub(in crate::mirror) const fn has_sync_failed(&self) -> bool {
-        self.sync_failed
-    }
-
-    /// Records the descriptor's sync failure, if any, and evicts it if still cached.
-    /// The reopen slot captures the generation after any eviction.
-    pub(super) fn evict_for_reopen(self) -> VacantEntry<'a> {
+impl OccupiedEntry {
+    fn retire_for_reopen(self) -> VacantEntry {
+        let generation = self.shared.retire(self.handle, &self.file);
+        drop(self.file);
         VacantEntry {
-            cache: self.cache,
+            shared: self.shared,
             handle: self.handle,
-            generation: FileCache::retire_in(&self.cache.state, self.handle, &self.file),
+            generation,
             guard: self.guard,
         }
-    }
-
-    /// Records the descriptor's sync failure, if any, and evicts it if still cached.
-    pub(super) fn remove(self) {
-        FileCache::retire_in(&self.cache.state, self.handle, &self.file);
     }
 
     /// Reads through a validated descriptor; a stale hit retains the I/O gate.
@@ -79,15 +65,20 @@ impl<'a> OccupiedEntry<'a> {
         self,
         offset: u64,
         count: u32,
-    ) -> io::Result<HitRead<'a>> {
-        match self.file.read_if_same(offset, count).await {
-            Ok(ReadOutcome::Read(chunk)) => Ok(HitRead::Read(chunk)),
-            Ok(ReadOutcome::Stale) => Ok(HitRead::Stale(self.evict_for_reopen())),
-            Err(error) => {
-                self.remove();
-                Err(error)
+    ) -> io::Result<HitRead> {
+        tokio::task::spawn_blocking(move || {
+            let entry = self;
+            match entry.file.read_if_same_blocking(offset, count) {
+                Ok(ReadOutcome::Read(chunk)) => Ok(HitRead::Read(chunk)),
+                Ok(ReadOutcome::Stale) => Ok(HitRead::Stale(entry.retire_for_reopen())),
+                Err(error) => {
+                    entry.shared.retire(entry.handle, &entry.file);
+                    Err(error)
+                }
             }
-        }
+        })
+        .await
+        .expect("read task panicked")
     }
 
     /// Writes through a validated descriptor; a stale hit retains the I/O gate.
@@ -96,229 +87,164 @@ impl<'a> OccupiedEntry<'a> {
         offset: u64,
         data: &Bytes,
         requested: WriteSync,
-    ) -> io::Result<HitWrite<'a>> {
-        let sync = if self.has_sync_failed() {
-            WriteSync::Durable
-        } else {
-            requested
-        };
-        let entry = if sync == WriteSync::Durable {
-            let Self {
-                cache,
-                handle,
-                file,
-                sync_failed,
-                guard,
-            } = self;
-            let state = Arc::clone(&cache.state);
-            let data = data.clone();
-            let (file, guard, result) = tokio::spawn(async move {
-                let result = file.write_if_same(offset, &data, sync).await;
-                if result.is_err() {
-                    FileCache::retire_in(&state, handle, &file);
-                }
-                (file, guard, result)
-            })
-            .await
-            .expect("write task panicked");
-            let outcome = result?;
-            return match outcome {
-                WriteOutcome::Written(metadata) => {
+    ) -> io::Result<HitWrite> {
+        let data = data.clone();
+        tokio::task::spawn_blocking(move || {
+            let entry = self;
+            let sync = if entry.sync_failed {
+                WriteSync::Durable
+            } else {
+                requested
+            };
+            match entry.file.write_if_same_blocking(offset, &data, sync) {
+                Ok(WriteOutcome::Written(metadata)) => {
                     Ok(HitWrite::Written(WrittenFile { metadata, sync }))
                 }
-                WriteOutcome::Stale => Ok(HitWrite::Stale(
-                    Self {
-                        cache,
-                        handle,
-                        file,
-                        sync_failed,
-                        guard,
-                    }
-                    .evict_for_reopen(),
-                )),
-            };
-        } else {
-            self.file.write_if_same(offset, data, sync).await
-        };
-        match entry {
-            Ok(WriteOutcome::Written(metadata)) => {
-                Ok(HitWrite::Written(WrittenFile { metadata, sync }))
+                Ok(WriteOutcome::Stale) => Ok(HitWrite::Stale(entry.retire_for_reopen())),
+                Err(error) => {
+                    entry.shared.retire(entry.handle, &entry.file);
+                    Err(error)
+                }
             }
-            Ok(WriteOutcome::Stale) => Ok(HitWrite::Stale(self.evict_for_reopen())),
-            Err(error) => {
-                self.remove();
-                Err(error)
-            }
-        }
+        })
+        .await
+        .expect("write task panicked")
     }
 
     /// Flushes this descriptor and records failure even if the request is dropped.
     pub(in crate::mirror) async fn sync_all(self) -> io::Result<()> {
-        sync_file(
-            Arc::clone(&self.cache.state),
-            self.guard,
-            self.handle,
-            self.file,
-        )
+        if self.sync_failed {
+            return Err(io::Error::other("writeback sync failed"));
+        }
+        let Self {
+            shared,
+            handle,
+            file,
+            guard,
+            ..
+        } = self;
+        let work = PendingGatedSync {
+            sync: file.begin_sync(),
+            shared,
+            guard,
+        };
+        tokio::task::spawn_blocking(move || {
+            let work = work;
+            let PendingGatedSync {
+                guard: _guard,
+                shared,
+                sync,
+            } = work;
+            shared.sync_and_record(handle, sync.file(), || sync.run())
+        })
         .await
+        .expect("sync task panicked")
     }
+}
+
+struct PendingGatedSync {
+    // The pending sync owns the descriptor and must drop before the gate on Windows.
+    sync: PendingSync,
+    shared: Arc<Shared>,
+    guard: OwnedRwLockReadGuard<()>,
 }
 
 /// Single-use insertion slot for a handle at the generation observed on a miss.
 #[derive(Debug)]
 #[must_use]
-pub(in crate::mirror) struct VacantEntry<'a> {
-    pub(super) cache: &'a FileCache,
+pub(in crate::mirror) struct VacantEntry {
+    pub(super) shared: Arc<Shared>,
     pub(super) handle: FileHandleU64,
     pub(super) generation: u64,
     pub(super) guard: OwnedRwLockReadGuard<()>,
 }
 
-impl<'a> VacantEntry<'a> {
-    /// Caches an eligible file and returns a hit bound to it, unless invalidation
-    /// changed the generation or the handle already has a writable descriptor.
-    /// A read-only descriptor can still be upgraded.
-    pub(in crate::mirror) fn insert(self, file: &OpenFile) -> Option<OccupiedEntry<'a>> {
-        let sync_failed = self.cache_file(file)?;
-        Some(OccupiedEntry {
-            cache: self.cache,
-            handle: self.handle,
-            file: file.clone(),
-            sync_failed,
-            guard: self.guard,
+impl VacantEntry {
+    /// Opens and reads the file, caching its descriptor only after a successful read.
+    pub(in crate::mirror) async fn open_and_read(
+        self,
+        path: PathBuf,
+        offset: u64,
+        count: u32,
+    ) -> io::Result<FileOpen<ReadChunk>> {
+        tokio::task::spawn_blocking(move || {
+            let entry = self;
+            // Bind the gate first so opened descriptors drop before it, even on unwind.
+            let Self {
+                guard: _guard,
+                shared,
+                handle,
+                generation,
+            } = entry;
+            let FileOpen::Opened(opened) = OpenFile::open_and_read_blocking(path, offset, count)?
+            else {
+                return Ok(FileOpen::NotRegularFile);
+            };
+            shared.publish(handle, generation, &opened.file);
+            Ok(FileOpen::Opened(opened.chunk))
         })
-    }
-
-    fn cache_file(&self, file: &OpenFile) -> Option<bool> {
-        if !file.is_cacheable() {
-            return None;
-        }
-        let capacity = self.cache.max_capacity.get();
-        let idle_timeout = self.cache.idle_timeout;
-        let mut expired = Vec::new();
-        let (evicted, replaced, sync_failed) = {
-            let mut state = self.cache.state.lock().expect("lock is poisoned");
-            if state.generation != self.generation
-                || state
-                    .entries
-                    .get(&self.handle)
-                    .is_some_and(|entry| entry.file.is_writable())
-            {
-                return None;
-            }
-
-            let now = Instant::now();
-            let mut evicted = None;
-            if !state.entries.contains_key(&self.handle) && state.entries.len() >= capacity {
-                expired = state.take_expired(now, idle_timeout);
-                if state.entries.len() >= capacity
-                    && let Some(least_recent) = state
-                        .entries
-                        .iter()
-                        .min_by_key(|(_, entry)| entry.last_used)
-                        .map(|(handle, _)| *handle)
-                {
-                    evicted = state.remove_entry(least_recent);
-                }
-            }
-            let replaced = state.remove_entry(self.handle);
-            state.entries.insert(
-                self.handle,
-                CachedFile {
-                    file: file.clone(),
-                    last_used: now,
-                },
-            );
-            (evicted, replaced, state.descriptor_sync_failed(file))
-        };
-        drop((expired, evicted, replaced));
-        Some(sync_failed)
-    }
-
-    /// Checks for a recorded failure before opening the path for commit.
-    pub(in crate::mirror) fn has_sync_failed(&self, path: &Path) -> bool {
-        FileCache::has_sync_failed_in(&self.cache.state, self.handle, path)
+        .await
+        .expect("open and read task panicked")
     }
 
     /// Publishes the descriptor before writing; uncached or failed paths sync immediately.
-    pub(in crate::mirror) async fn insert_and_write(
+    pub(in crate::mirror) async fn open_and_write(
         self,
-        file: OpenFile,
+        path: PathBuf,
         offset: u64,
         data: Bytes,
         requested: WriteSync,
-    ) -> io::Result<WrittenFile> {
-        let sync = match self.cache_file(&file) {
-            Some(false) => requested,
-            _ => WriteSync::Durable,
-        };
-        let Self {
-            cache,
-            handle,
-            guard,
-            ..
-        } = self;
-        let metadata = if sync == WriteSync::Deferred {
-            let result = write_file(&cache.state, handle, &file, offset, &data, sync).await;
-            drop(file);
-            drop(guard);
-            result?
-        } else {
-            let state = Arc::clone(&cache.state);
-            tokio::spawn(async move {
-                let result = write_file(&state, handle, &file, offset, &data, sync).await;
-                drop(file);
-                drop(guard);
-                result
-            })
-            .await
-            .expect("write task panicked")?
-        };
-        Ok(WrittenFile { metadata, sync })
+    ) -> io::Result<FileOpen<WrittenFile>> {
+        tokio::task::spawn_blocking(move || {
+            let entry = self;
+            // Keep the gate alive until the opened descriptor has dropped.
+            let Self {
+                guard: _guard,
+                shared,
+                handle,
+                generation,
+            } = entry;
+            let FileOpen::Opened(file) = OpenFile::open_write_blocking(path)? else {
+                return Ok(FileOpen::NotRegularFile);
+            };
+            let sync = match shared.publish(handle, generation, &file) {
+                PublishOutcome::Clean => requested,
+                PublishOutcome::SyncFailed | PublishOutcome::NotCached => WriteSync::Durable,
+            };
+            match file.write_blocking(offset, &data, sync) {
+                Ok(metadata) => Ok(FileOpen::Opened(WrittenFile { metadata, sync })),
+                Err(error) => {
+                    shared.retire(handle, &file);
+                    Err(error)
+                }
+            }
+        })
+        .await
+        .expect("open and write task panicked")
     }
 
     /// Flushes a freshly opened descriptor without caching it.
-    pub(in crate::mirror) async fn sync_all(self, file: OpenFile) -> io::Result<()> {
-        sync_file(Arc::clone(&self.cache.state), self.guard, self.handle, file).await
+    pub(in crate::mirror) async fn open_and_sync(self, path: PathBuf) -> io::Result<FileOpen<()>> {
+        if self.shared.has_sync_failed(self.handle, &path) {
+            return Err(io::Error::other("writeback sync failed"));
+        }
+        tokio::task::spawn_blocking(move || {
+            let entry = self;
+            // The pending sync owns the descriptor and drops before the gate.
+            let Self {
+                guard: _guard,
+                shared,
+                handle,
+                ..
+            } = entry;
+            let FileOpen::Opened(file) = OpenFile::open_write_blocking(path)? else {
+                return Ok(FileOpen::NotRegularFile);
+            };
+            let sync = file.begin_sync();
+            shared.sync_and_record(handle, sync.file(), || sync.run())?;
+            Ok(FileOpen::Opened(()))
+        })
+        .await
+        .expect("open and sync task panicked")
     }
-}
-
-async fn write_file(
-    state: &Mutex<CacheState>,
-    handle: FileHandleU64,
-    file: &OpenFile,
-    offset: u64,
-    data: &Bytes,
-    sync: WriteSync,
-) -> io::Result<Metadata> {
-    let result = file.write(offset, data, sync).await;
-    if result.is_err() {
-        FileCache::retire_in(state, handle, file);
-    }
-    result
-}
-
-async fn sync_file(
-    state: Arc<Mutex<CacheState>>,
-    guard: OwnedRwLockReadGuard<()>,
-    handle: FileHandleU64,
-    file: OpenFile,
-) -> io::Result<()> {
-    tokio::spawn(async move {
-        let result = match file.sync_all().await {
-            Err(error) => {
-                FileCache::retire_in(&state, handle, &file);
-                Err(error)
-            }
-            Ok(()) if FileCache::has_sync_failed_in(&state, handle, file.path()) => {
-                Err(io::Error::other("writeback sync failed"))
-            }
-            Ok(()) => Ok(()),
-        };
-        drop(file);
-        drop(guard);
-        result
-    })
-    .await
-    .expect("sync task panicked")
 }

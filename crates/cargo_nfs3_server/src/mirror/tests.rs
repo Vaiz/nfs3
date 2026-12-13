@@ -4,6 +4,7 @@ use nfs3_server::vfs::{NextResult, ReadDirIterator, ReadDirPlusIterator};
 use tempfile::tempdir;
 use tokio::fs;
 
+use super::open_file::OpenFile;
 use super::*;
 
 async fn create_test_fs_with_files(files: &[&str]) -> (tempfile::TempDir, Fs, FileHandleU64) {
@@ -330,7 +331,7 @@ async fn unchecked_create_does_not_truncate_a_symlink_target() {
 fn racing_cold_writes_keep_the_first_descriptor() {
     tokio::runtime::Builder::new_current_thread()
         .enable_time()
-        // Serialize blocking work so both cold opens precede the first write.
+        // Queue both misses before the first worker can open and publish its descriptor.
         .max_blocking_threads(1)
         .build()
         .unwrap()
@@ -1063,8 +1064,7 @@ async fn write_evicts_descriptor_after_local_permission_revocation() {
     assert!(matches!(
         original
             .file()
-            .write_if_same(0, &data, WriteSync::Durable)
-            .await
+            .write_if_same_blocking(0, &data, WriteSync::Durable)
             .unwrap(),
         open_file::WriteOutcome::Stale
     ));

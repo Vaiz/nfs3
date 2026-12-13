@@ -76,9 +76,16 @@ pub(super) enum ReadOutcome {
 /// Result of opening a path without accepting non-regular files.
 /// Read opens report directories as `IsADirectory` instead.
 #[derive(Debug)]
-pub(super) enum FileOpen {
-    Opened(OpenFile),
+pub(super) enum FileOpen<T> {
+    Opened(T),
     NotRegularFile,
+}
+
+/// A descriptor and the first chunk read from it.
+#[derive(Debug)]
+pub(super) struct OpenedRead {
+    pub(super) file: OpenFile,
+    pub(super) chunk: ReadChunk,
 }
 
 /// Result of validating a cached descriptor before writing to it.
@@ -171,13 +178,13 @@ struct SyncPause {
 pub(super) struct OpenFile(Arc<OpenFileInner>);
 
 impl OpenFile {
-    /// Opens a regular file for reading, following symlinks and reporting directories as errors.
+    /// Opens and reads a regular file, following symlinks and rejecting directories.
     /// Only regular files whose validation metadata matches before and after open are cacheable.
-    pub(super) async fn open_read(path: PathBuf) -> io::Result<FileOpen> {
-        tokio::task::spawn_blocking(move || Self::open_read_blocking(path)).await?
-    }
-
-    fn open_read_blocking(path: PathBuf) -> io::Result<FileOpen> {
+    pub(super) fn open_and_read_blocking(
+        path: PathBuf,
+        offset: u64,
+        count: u32,
+    ) -> io::Result<FileOpen<OpenedRead>> {
         let link_meta = std::fs::symlink_metadata(&path)?;
         let regular = if link_meta.is_symlink() {
             is_regular_not_directory(&std::fs::metadata(&path)?)?
@@ -194,22 +201,14 @@ impl OpenFile {
         }
         let identity = FileIdentity::from_metadata(&file_meta);
         let cacheable = link_meta.is_file() && FileIdentity::from_metadata(&link_meta) == identity;
-        Ok(FileOpen::Opened(Self::new(
-            file,
-            path,
-            Access::ReadOnly,
-            cacheable,
-            identity,
-        )))
+        let file = Self::new(file, path, Access::ReadOnly, cacheable, identity);
+        let chunk = file.read_with_len(file_meta.len(), offset, count)?;
+        Ok(FileOpen::Opened(OpenedRead { file, chunk }))
     }
 
     /// Opens a regular file for reading and writing, or for writing only if
     /// read access is denied. Write-only descriptors are not cacheable.
-    pub(super) async fn open_write(path: PathBuf) -> io::Result<FileOpen> {
-        tokio::task::spawn_blocking(move || Self::open_write_blocking(path)).await?
-    }
-
-    fn open_write_blocking(path: PathBuf) -> io::Result<FileOpen> {
+    pub(super) fn open_write_blocking(path: PathBuf) -> io::Result<FileOpen<Self>> {
         let link_meta = std::fs::symlink_metadata(&path)?;
         if !link_meta.file_type().is_file() {
             return Ok(FileOpen::NotRegularFile);
@@ -269,33 +268,19 @@ impl OpenFile {
         matches!(self.0.access, Access::ReadWrite | Access::WriteOnly)
     }
 
-    /// Reads up to `count` bytes at `offset` without relying on a shared cursor.
-    pub(super) async fn read(&self, offset: u64, count: u32) -> io::Result<ReadChunk> {
-        let file = self.clone();
-        tokio::task::spawn_blocking(move || file.read_blocking(offset, count)).await?
-    }
-
-    fn read_blocking(&self, offset: u64, count: u32) -> io::Result<ReadChunk> {
-        self.read_with_len(self.0.file.metadata()?.len(), offset, count)
-    }
-
     /// Reads only if both path and descriptor still match the recorded metadata.
     /// Unix checks device, inode, mode, owner, group, and status-change time.
     /// Windows uses a best-effort comparison without unsafe FFI.
-    pub(super) async fn read_if_same(&self, offset: u64, count: u32) -> io::Result<ReadOutcome> {
-        let file = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let metadata = {
-                let identity = file.0.identity.read().expect("lock is poisoned");
-                file.metadata_if_same(&identity)?
-            };
-            let Some(metadata) = metadata else {
-                return Ok(ReadOutcome::Stale);
-            };
-            file.read_with_len(metadata.len(), offset, count)
-                .map(ReadOutcome::Read)
-        })
-        .await?
+    pub(super) fn read_if_same_blocking(&self, offset: u64, count: u32) -> io::Result<ReadOutcome> {
+        let metadata = {
+            let identity = self.0.identity.read().expect("lock is poisoned");
+            self.metadata_if_same(&identity)?
+        };
+        let Some(metadata) = metadata else {
+            return Ok(ReadOutcome::Stale);
+        };
+        self.read_with_len(metadata.len(), offset, count)
+            .map(ReadOutcome::Read)
     }
 
     fn read_with_len(&self, len: u64, offset: u64, count: u32) -> io::Result<ReadChunk> {
@@ -318,58 +303,48 @@ impl OpenFile {
     }
 
     /// Writes at `offset`, refreshes the recorded metadata, and syncs if requested.
-    pub(super) async fn write(
+    pub(super) fn write_blocking(
         &self,
         offset: u64,
-        data: &Bytes,
+        data: &[u8],
         sync: WriteSync,
     ) -> io::Result<Metadata> {
-        let file = self.clone();
-        let data = data.clone();
-        tokio::task::spawn_blocking(move || {
-            let snapshot = {
-                let mut identity = file.0.identity.write().expect("lock is poisoned");
-                if file.has_sync_failed() {
-                    return Err(io::Error::other("cached file previously failed to sync"));
-                }
-                file.write_and_refresh(offset, &data, &mut identity)?
-            };
-            if sync == WriteSync::Durable {
-                file.sync(SyncTarget::Write(snapshot.seq))?;
+        let snapshot = {
+            let mut identity = self.0.identity.write().expect("lock is poisoned");
+            if self.has_sync_failed() {
+                return Err(io::Error::other("cached file previously failed to sync"));
             }
-            Ok(snapshot.metadata)
-        })
-        .await?
+            self.write_and_refresh(offset, data, &mut identity)?
+        };
+        if sync == WriteSync::Durable {
+            self.sync(SyncTarget::Write(snapshot.seq))?;
+        }
+        Ok(snapshot.metadata)
     }
 
     /// Writes only if both path and descriptor match the recorded metadata,
     /// and syncs if requested.
     /// On Windows, metadata validation does not detect ACL-only changes.
-    pub(super) async fn write_if_same(
+    pub(super) fn write_if_same_blocking(
         &self,
         offset: u64,
-        data: &Bytes,
+        data: &[u8],
         sync: WriteSync,
     ) -> io::Result<WriteOutcome> {
-        let file = self.clone();
-        let data = data.clone();
-        tokio::task::spawn_blocking(move || {
-            if file.has_sync_failed() {
+        if self.has_sync_failed() {
+            return Ok(WriteOutcome::Stale);
+        }
+        let snapshot = {
+            let mut identity = self.0.identity.write().expect("lock is poisoned");
+            if self.metadata_if_same(&identity)?.is_none() || self.has_sync_failed() {
                 return Ok(WriteOutcome::Stale);
             }
-            let snapshot = {
-                let mut identity = file.0.identity.write().expect("lock is poisoned");
-                if file.metadata_if_same(&identity)?.is_none() || file.has_sync_failed() {
-                    return Ok(WriteOutcome::Stale);
-                }
-                file.write_and_refresh(offset, &data, &mut identity)?
-            };
-            if sync == WriteSync::Durable {
-                file.sync(SyncTarget::Write(snapshot.seq))?;
-            }
-            Ok(WriteOutcome::Written(snapshot.metadata))
-        })
-        .await?
+            self.write_and_refresh(offset, data, &mut identity)?
+        };
+        if sync == WriteSync::Durable {
+            self.sync(SyncTarget::Write(snapshot.seq))?;
+        }
+        Ok(WriteOutcome::Written(snapshot.metadata))
     }
 
     fn metadata_if_same(&self, identity: &FileIdentity) -> io::Result<Option<Metadata>> {
@@ -398,12 +373,12 @@ impl OpenFile {
         Ok(WriteSnapshot { metadata, seq })
     }
 
-    /// Flushes the entire descriptor without rechecking its path. Only a sync
-    /// started after this request entered can satisfy it.
-    pub(super) async fn sync_all(&self) -> io::Result<()> {
+    /// Captures the sync epoch before scheduling a flush of this descriptor.
+    /// On a cache hit, capturing it on the async thread lets concurrent COMMITs
+    /// share a flush that started after they arrived, even while queued.
+    pub(super) fn begin_sync(self) -> PendingSync {
         let epoch = self.0.started_epoch.load(Ordering::Acquire);
-        let file = self.clone();
-        tokio::task::spawn_blocking(move || file.sync(SyncTarget::AfterEpoch(epoch))).await?
+        PendingSync { file: self, epoch }
     }
 
     /// Returns whether a sync on this descriptor has failed.
@@ -485,6 +460,25 @@ impl OpenFile {
     /// Counts owners of the open descriptor for eviction assertions.
     pub(super) fn strong_count(&self) -> usize {
         Arc::strong_count(&self.0)
+    }
+}
+
+/// A descriptor and the epoch that a subsequent flush must advance past.
+#[derive(Debug)]
+pub(super) struct PendingSync {
+    file: OpenFile,
+    epoch: u64,
+}
+
+impl PendingSync {
+    /// Borrows the descriptor for cache retirement or failure checks.
+    pub(super) const fn file(&self) -> &OpenFile {
+        &self.file
+    }
+
+    /// Waits for a flush that started after the captured epoch.
+    pub(super) fn run(&self) -> io::Result<()> {
+        self.file.sync(SyncTarget::AfterEpoch(self.epoch))
     }
 }
 

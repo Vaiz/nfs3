@@ -4,6 +4,7 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -13,7 +14,7 @@ pub(super) use entry::{HitRead, HitWrite, Lookup, OccupiedEntry, VacantEntry};
 use nfs3_server::vfs::FileHandleU64;
 use tokio::sync::RwLock;
 
-use super::OpenFile;
+use super::open_file::OpenFile;
 
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_MAX_CAPACITY: NonZeroUsize = NonZeroUsize::new(64).unwrap();
@@ -35,6 +36,20 @@ impl CachedFile {
     fn is_idle(&self, now: Instant, idle_timeout: Duration) -> bool {
         now.saturating_duration_since(self.last_used) >= idle_timeout
     }
+}
+
+#[must_use]
+struct PublishedFile {
+    sync_failed: bool,
+    expired: Vec<CachedFile>,
+    evicted: Option<CachedFile>,
+    replaced: Option<CachedFile>,
+}
+
+pub(super) enum PublishOutcome {
+    Clean,
+    SyncFailed,
+    NotCached,
 }
 
 #[derive(Debug, Default)]
@@ -110,6 +125,54 @@ impl CacheState {
     fn take_expired(&mut self, now: Instant, idle_timeout: Duration) -> Vec<CachedFile> {
         self.extract_entries(|entry| entry.is_idle(now, idle_timeout))
     }
+
+    fn publish(
+        &mut self,
+        handle: FileHandleU64,
+        generation: u64,
+        file: &OpenFile,
+        max_capacity: NonZeroUsize,
+        idle_timeout: Duration,
+    ) -> Option<PublishedFile> {
+        if self.generation != generation
+            || self
+                .entries
+                .get(&handle)
+                .is_some_and(|entry| entry.file.is_writable())
+        {
+            return None;
+        }
+
+        let now = Instant::now();
+        let mut expired = Vec::new();
+        let mut evicted = None;
+        if !self.entries.contains_key(&handle) && self.entries.len() >= max_capacity.get() {
+            expired = self.take_expired(now, idle_timeout);
+            if self.entries.len() >= max_capacity.get()
+                && let Some(least_recent) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(handle, _)| *handle)
+            {
+                evicted = self.remove_entry(least_recent);
+            }
+        }
+        let replaced = self.remove_entry(handle);
+        self.entries.insert(
+            handle,
+            CachedFile {
+                file: file.clone(),
+                last_used: now,
+            },
+        );
+        Some(PublishedFile {
+            sync_failed: self.descriptor_sync_failed(file),
+            expired,
+            evicted,
+            replaced,
+        })
+    }
 }
 
 /// Bounded cache of read-only and read-write descriptors with an idle timeout
@@ -120,9 +183,7 @@ impl CacheState {
 /// cannot block unrelated cache operations.
 #[derive(Debug)]
 pub(super) struct FileCache {
-    idle_timeout: Duration,
-    max_capacity: NonZeroUsize,
-    state: Arc<Mutex<CacheState>>,
+    shared: Arc<Shared>,
     // The async gate always precedes the state mutex.
     mutations: Arc<RwLock<()>>,
 }
@@ -138,44 +199,43 @@ impl FileCache {
     }
 
     fn with_limits(idle_timeout: Duration, max_capacity: NonZeroUsize) -> Self {
-        let state = Arc::new(Mutex::new(CacheState::default()));
-        let weak = Arc::downgrade(&state);
+        let shared = Arc::new(Shared {
+            idle_timeout,
+            max_capacity,
+            state: Mutex::new(CacheState::default()),
+        });
+        let weak = Arc::downgrade(&shared);
         let mutations = Arc::new(RwLock::new(()));
         let weak_mutations = Arc::downgrade(&mutations);
         let interval = (idle_timeout / 2).max(Duration::from_millis(1));
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(interval).await;
-                let Some(state) = weak.upgrade() else { break };
+                let Some(shared) = weak.upgrade() else { break };
                 let Some(mutations) = weak_mutations.upgrade() else {
                     break;
                 };
                 let _guard = mutations.read().await;
                 let expired = {
-                    let mut state = state.lock().expect("lock is poisoned");
+                    let mut state = shared.state.lock().expect("lock is poisoned");
                     let now = Instant::now();
-                    state.take_expired(now, idle_timeout)
+                    state.take_expired(now, shared.idle_timeout)
                 };
                 drop(expired);
             }
         });
-        Self {
-            idle_timeout,
-            max_capacity,
-            state,
-            mutations,
-        }
+        Self { shared, mutations }
     }
 
     /// Returns a cached descriptor and refreshes its last use, or returns a slot.
     /// Idle entries remain available until a cleanup or eviction removes them.
-    pub(super) async fn lookup(&self, handle: FileHandleU64) -> Lookup<'_> {
+    pub(super) async fn lookup(&self, handle: FileHandleU64) -> Lookup {
         self.lookup_with(handle, |_| true).await
     }
 
     /// Returns and refreshes a read-write hit, or returns a slot without
     /// disturbing an existing read-only entry.
-    pub(super) async fn lookup_writable(&self, handle: FileHandleU64) -> Lookup<'_> {
+    pub(super) async fn lookup_writable(&self, handle: FileHandleU64) -> Lookup {
         self.lookup_with(handle, OpenFile::is_writable).await
     }
 
@@ -183,16 +243,17 @@ impl FileCache {
         &self,
         handle: FileHandleU64,
         accepts: impl FnOnce(&OpenFile) -> bool,
-    ) -> Lookup<'_> {
+    ) -> Lookup {
         let guard = Arc::clone(&self.mutations).read_owned().await;
-        let mut state = self.state.lock().expect("lock is poisoned");
+        let mut state = self.shared.state.lock().expect("lock is poisoned");
+        let shared = Arc::clone(&self.shared);
         if let Some(entry) = state.entries.get_mut(&handle)
             && accepts(&entry.file)
         {
             entry.last_used = Instant::now();
             let file = entry.file.clone();
             return Lookup::Hit(OccupiedEntry {
-                cache: self,
+                shared,
                 handle,
                 sync_failed: state.descriptor_sync_failed(&file),
                 file,
@@ -200,40 +261,11 @@ impl FileCache {
             });
         }
         Lookup::Miss(VacantEntry {
-            cache: self,
+            shared,
             handle,
             generation: state.generation,
             guard,
         })
-    }
-
-    fn has_sync_failed_in(state: &Mutex<CacheState>, handle: FileHandleU64, path: &Path) -> bool {
-        let state = state.lock().expect("lock is poisoned");
-        state.failed_syncs.contains(path)
-            || state
-                .entries
-                .get(&handle)
-                .is_some_and(|entry| entry.file.has_sync_failed())
-    }
-
-    fn retire_in(state: &Mutex<CacheState>, handle: FileHandleU64, file: &OpenFile) -> u64 {
-        let (removed, generation) = {
-            let mut state = state.lock().expect("lock is poisoned");
-            let removed = if state
-                .entries
-                .get(&handle)
-                .is_some_and(|entry| entry.file.ptr_eq(file))
-            {
-                state.generation = state.generation.wrapping_add(1);
-                state.remove_entry(handle)
-            } else {
-                state.failed_syncs.record(file);
-                None
-            };
-            (removed, state.generation)
-        };
-        drop(removed);
-        generation
     }
 
     /// Evicts descriptors before running `op` exclusively, preserving failures.
@@ -308,20 +340,108 @@ impl FileCache {
         Fut: Future<Output = Result<T, E>> + Send,
     {
         let guard = Arc::clone(&self.mutations).write_owned().await;
-        let state = Arc::clone(&self.state);
+        let shared = Arc::clone(&self.shared);
         // Keep the gate through bookkeeping even if the request is cancelled.
         tokio::spawn(async move {
             let _guard = guard;
-            let removed = state.lock().expect("lock is poisoned").remove_paths(&paths);
+            let removed = shared
+                .state
+                .lock()
+                .expect("lock is poisoned")
+                .remove_paths(&paths);
             drop(removed);
             let result = op(paths.clone()).await;
             if let Ok(value) = &result {
-                let mut state = state.lock().expect("lock is poisoned");
+                let mut state = shared.state.lock().expect("lock is poisoned");
                 on_success(&mut state.failed_syncs, &paths, value);
             }
             result
         })
         .await
         .expect("mutation task panicked")
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Shared {
+    idle_timeout: Duration,
+    max_capacity: NonZeroUsize,
+    state: Mutex<CacheState>,
+}
+
+impl Shared {
+    fn publish(&self, handle: FileHandleU64, generation: u64, file: &OpenFile) -> PublishOutcome {
+        if !file.is_cacheable() {
+            return PublishOutcome::NotCached;
+        }
+        let published = self.state.lock().expect("lock is poisoned").publish(
+            handle,
+            generation,
+            file,
+            self.max_capacity,
+            self.idle_timeout,
+        );
+        let Some(PublishedFile {
+            sync_failed,
+            expired,
+            evicted,
+            replaced,
+        }) = published
+        else {
+            return PublishOutcome::NotCached;
+        };
+        drop((expired, evicted, replaced));
+        if sync_failed {
+            PublishOutcome::SyncFailed
+        } else {
+            PublishOutcome::Clean
+        }
+    }
+
+    fn has_sync_failed(&self, handle: FileHandleU64, path: &Path) -> bool {
+        let state = self.state.lock().expect("lock is poisoned");
+        state.failed_syncs.contains(path)
+            || state
+                .entries
+                .get(&handle)
+                .is_some_and(|entry| entry.file.has_sync_failed())
+    }
+
+    fn retire(&self, handle: FileHandleU64, file: &OpenFile) -> u64 {
+        let (removed, generation) = {
+            let mut state = self.state.lock().expect("lock is poisoned");
+            let removed = if state
+                .entries
+                .get(&handle)
+                .is_some_and(|entry| entry.file.ptr_eq(file))
+            {
+                state.generation = state.generation.wrapping_add(1);
+                state.remove_entry(handle)
+            } else {
+                state.failed_syncs.record(file);
+                None
+            };
+            (removed, state.generation)
+        };
+        drop(removed);
+        generation
+    }
+
+    fn sync_and_record(
+        &self,
+        handle: FileHandleU64,
+        file: &OpenFile,
+        run: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        match run() {
+            Err(error) => {
+                self.retire(handle, file);
+                Err(error)
+            }
+            Ok(()) if self.has_sync_failed(handle, file.path()) => {
+                Err(io::Error::other("writeback sync failed"))
+            }
+            Ok(()) => Ok(()),
+        }
     }
 }
