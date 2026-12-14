@@ -1,326 +1,132 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// `TransactionTracker` tracks the state of transactions to detect retransmissions.
-#[derive(Debug)]
-pub struct TransactionTracker {
+const DEFAULT_RETENTION_PERIOD: Duration = Duration::from_secs(60);
+const DEFAULT_TRIM_LIMIT: usize = 2048;
+
+/// Detects retransmissions within a single TCP connection.
+///
+/// The server does not cache replies as described in RFC 1813. Suppressing a
+/// retransmission after a reconnect could leave the client waiting for a reply
+/// it can no longer receive, so deduplication state is discarded when the
+/// connection closes.
+pub(crate) struct TransactionTracker {
+    state: Mutex<TransactionState>,
     retention_period: Duration,
-    transactions: RwLock<HashMap<String, Arc<Mutex<ClientTransactions>>>>,
-    max_active_transactions: u16,
     trim_limit: usize,
 }
 
 impl TransactionTracker {
-    #[must_use]
-    pub fn new(
-        retention_period: Duration,
-        max_active_transactions: u16,
-        trim_limit: usize,
-    ) -> Self {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(TransactionState::default()),
+            retention_period: DEFAULT_RETENTION_PERIOD,
+            trim_limit: DEFAULT_TRIM_LIMIT,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_config(retention_period: Duration, trim_limit: usize) -> Self {
         Self {
             retention_period,
-            transactions: RwLock::new(HashMap::new()),
-            max_active_transactions,
             trim_limit,
+            ..Self::new()
         }
     }
 
-    pub(crate) fn start_transaction(
-        &self,
-        client_addr: &str,
-        xid: u32,
-        now: Instant,
-    ) -> Result<TransactionLock, TransactionError> {
-        // First, we check if client is already in the transactions map
-        {
-            let transactions = self
-                .transactions
-                .read()
-                .expect("unable to unlock transactions mutex");
-
-            if let Some(client_transactions) = transactions.get(client_addr) {
-                let mut client_lock = client_transactions.lock().expect("lock is poisoned");
-                client_lock.add_transaction(xid, now)?;
-                return Ok(TransactionLock::new(
-                    Arc::clone(client_transactions),
-                    xid,
-                    self.retention_period,
-                ));
+    pub(crate) fn start(&self, xid: u32) -> Option<TransactionGuard<'_>> {
+        let mut state = self.state.lock().expect("lock is poisoned");
+        match state.entries.entry(xid) {
+            Entry::Vacant(entry) => {
+                entry.insert(TransactionStatus::InProgress);
+            }
+            Entry::Occupied(entry) => {
+                if matches!(entry.get(), TransactionStatus::InProgress) {
+                    return None;
+                }
+                self.prune_expired(&mut state, Instant::now());
+                let Entry::Vacant(entry) = state.entries.entry(xid) else {
+                    return None;
+                };
+                entry.insert(TransactionStatus::InProgress);
             }
         }
-
-        // If client is not in the transactions map, we need to add it
-        // It's possible that another thread added it while we were checking, so we need to
-        // check again
-        let mut transactions = self.transactions.write().expect("lock is poisoned");
-
-        let val = transactions
-            .entry(client_addr.to_owned())
-            .or_insert_with(|| self.new_client_transactions(now));
-
-        let mut client_lock = val.lock().expect("lock is poisoned");
-        client_lock.add_transaction(xid, now)?;
-
-        Ok(TransactionLock::new(
-            Arc::clone(val),
-            xid,
-            self.retention_period,
-        ))
+        Some(TransactionGuard { tracker: self, xid })
     }
 
-    fn new_client_transactions(&self, now: Instant) -> Arc<Mutex<ClientTransactions>> {
-        Arc::new(Mutex::new(ClientTransactions::new(
-            now,
-            self.max_active_transactions,
-            self.trim_limit,
-        )))
-    }
-
-    pub(crate) fn cleanup(&self, now: Instant) {
-        let mut transactions = self.transactions.write().expect("lock is poisoned");
-
-        transactions.retain(|_, client_transactions| {
-            let mut client_lock = client_transactions.lock().expect("lock is poisoned");
-            if client_lock.is_active(now, self.retention_period) {
-                client_lock.remove_old_transactions(now, self.retention_period);
-                true
-            } else {
-                // If the client is not active, we remove it from the map
-                false
-            }
-        });
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransactionError {
-    AlreadyExists,
-    TooManyRequests,
-}
-
-impl std::fmt::Display for TransactionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::AlreadyExists => write!(f, "transaction already exists"),
-            Self::TooManyRequests => write!(f, "too many requests"),
+    fn prune_expired(&self, state: &mut TransactionState, now: Instant) {
+        while state.completed_order.front().is_some_and(|&xid| {
+            now.saturating_duration_since(state.completed_at(xid)) > self.retention_period
+        }) {
+            state.evict_oldest_completion();
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TransactionState {
+#[derive(Default)]
+struct TransactionState {
+    entries: HashMap<u32, TransactionStatus>,
+    completed_order: VecDeque<u32>,
+}
+
+impl TransactionState {
+    fn completed_at(&self, xid: u32) -> Instant {
+        match self.entries.get(&xid) {
+            Some(TransactionStatus::Completed(at)) => *at,
+            _ => panic!("completion queue must reference a completed transaction"),
+        }
+    }
+
+    fn complete(&mut self, xid: u32, mut now: Instant) {
+        if let Some(&last_xid) = self.completed_order.back() {
+            // Mutex acquisition can reorder timestamps sampled by different threads.
+            now = now.max(self.completed_at(last_xid));
+        }
+        *self
+            .entries
+            .get_mut(&xid)
+            .expect("active transaction is tracked") = TransactionStatus::Completed(now);
+        self.completed_order.push_back(xid);
+    }
+
+    fn evict_oldest_completion(&mut self) -> bool {
+        let Some(xid) = self.completed_order.pop_front() else {
+            return false;
+        };
+        self.entries
+            .remove(&xid)
+            .expect("completed transaction is tracked");
+        true
+    }
+}
+
+enum TransactionStatus {
     InProgress,
     Completed(Instant),
 }
 
-#[derive(Debug)]
-struct Transaction {
+/// Marks an RPC complete when its handler finishes, is cancelled, or panics.
+#[must_use]
+pub(crate) struct TransactionGuard<'a> {
+    tracker: &'a TransactionTracker,
     xid: u32,
-    state: TransactionState,
 }
 
-impl Transaction {
-    const fn in_progress(xid: u32) -> Self {
-        Self {
-            xid,
-            state: TransactionState::InProgress,
-        }
-    }
-
-    fn complete(&mut self, now: Instant) {
-        assert!(
-            matches!(self.state, TransactionState::InProgress),
-            "transaction is already completed"
-        );
-        self.state = TransactionState::Completed(now);
-    }
-
-    fn is_stale(&self, now: Instant, max_age: Duration) -> bool {
-        match self.state {
-            TransactionState::InProgress => false,
-            TransactionState::Completed(tx_time) => now - tx_time > max_age,
-        }
-    }
-}
-
-#[derive(Debug)]
-struct ClientTransactions {
-    // Sorted by the xid of the transaction
-    // In general, it's expected that transactions from the same host will be in order
-    transactions: VecDeque<Transaction>,
-    last_active: Instant,
-    active_transactions: u16,
-    max_active_transactions: u16,
-    trim_limit: usize,
-}
-
-impl ClientTransactions {
-    /// Creates a new `ClientTransactions` instance with the given parameters.
-    /// `max_active_transactions` is the maximum number of transactions that can be active at the
-    /// same time.
-    /// `trim_limit` is the soft limit for number of transactions that can be kept in memory.
-    /// `max_active_transactions` should be less than `trim_limit`.
-    fn new(now: Instant, max_active_transactions: u16, trim_limit: usize) -> Self {
-        assert!((max_active_transactions as usize) < trim_limit);
-        Self {
-            transactions: VecDeque::new(),
-            last_active: now,
-            active_transactions: 0,
-            max_active_transactions,
-            trim_limit,
-        }
-    }
-    // Finds a transaction by its xid taking into account that the list is sorted
-    #[expect(
-        clippy::option_if_let_else,
-        reason = "Keep the early return for an empty transaction list visible"
-    )]
-    fn find_transaction(&self, xid: u32) -> Result<usize, usize> {
-        use std::cmp::Ordering;
-        if let Some(last_tx) = self.transactions.back() {
-            match last_tx.xid.cmp(&xid) {
-                // transaction is the last one, so we can return it directly
-                Ordering::Equal => Ok(self.transactions.len() - 1),
-                // transaction does not exist, so we return the position where it should be inserted
-                Ordering::Less => Err(self.transactions.len()),
-                // transaction is not the last one, so we need to do a binary search
-                Ordering::Greater => self.transactions.binary_search_by_key(&xid, |t| t.xid),
-            }
-        } else {
-            // transaction list is empty
-            Err(0)
-        }
-    }
-
-    fn add_transaction(&mut self, xid: u32, now: Instant) -> Result<(), TransactionError> {
-        self.last_active = now;
-        match self.find_transaction(xid) {
-            Ok(_) => Err(TransactionError::AlreadyExists),
-            Err(p) => {
-                if self.active_transactions >= self.max_active_transactions {
-                    return Err(TransactionError::TooManyRequests);
-                }
-                self.active_transactions += 1;
-                self.transactions.insert(p, Transaction::in_progress(xid));
-                self.trim_if_needed();
-                Ok(())
-            }
-        }
-    }
-
-    fn complete_transaction(&mut self, xid: u32, now: Instant) {
-        self.last_active = now;
-        if let Ok(p) = self.find_transaction(xid) {
-            self.transactions[p].complete(now);
-            self.active_transactions -= 1;
-        } else {
-            // transaction not found, do nothing
-        }
-    }
-
-    /// Removes transactions older than the specified `max_age`, starting from the beginning of the
-    /// list.
-    fn remove_old_transactions(&mut self, now: Instant, max_age: Duration) {
-        while let Some(tx) = self.transactions.front() {
-            if tx.is_stale(now, max_age) {
-                self.transactions.pop_front();
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn is_active(&self, now: Instant, max_age: Duration) -> bool {
-        if now - self.last_active < max_age {
-            true
-        } else {
-            self.has_active_transactions(now, max_age)
-        }
-    }
-
-    fn has_active_transactions(&self, now: Instant, max_age: Duration) -> bool {
-        self.transactions
-            .iter()
-            .any(|tx| !tx.is_stale(now, max_age))
-    }
-
-    // Remove the oldest transactions until we are below the trim limit
-    #[expect(
-        clippy::unwrap_used,
-        reason = "The loop condition ensures the queue is nonempty"
-    )]
-    fn trim_if_needed(&mut self) {
-        while self.transactions.len() > self.trim_limit {
-            if matches!(
-                self.transactions.front().unwrap().state,
-                TransactionState::InProgress
-            ) {
-                // If the transaction is still in progress, we can't remove it
-                break;
-            }
-            self.transactions.pop_front();
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct TransactionLock {
-    transactions: Arc<Mutex<ClientTransactions>>,
-    xid: u32,
-    retention_period: Duration,
-}
-
-impl TransactionLock {
-    const fn new(
-        transactions: Arc<Mutex<ClientTransactions>>,
-        xid: u32,
-        retention_period: Duration,
-    ) -> Self {
-        Self {
-            transactions,
-            xid,
-            retention_period,
-        }
-    }
-}
-
-impl Drop for TransactionLock {
+impl Drop for TransactionGuard<'_> {
     fn drop(&mut self) {
+        let mut state = match self.tracker.state.lock() {
+            Ok(state) => state,
+            Err(_) if std::thread::panicking() => return,
+            Err(error) => panic!("lock is poisoned: {error}"),
+        };
         let now = Instant::now();
-        let mut transactions = self.transactions.lock().expect("lock is poisoned");
-        transactions.complete_transaction(self.xid, now);
-        transactions.remove_old_transactions(now, self.retention_period);
-    }
-}
-
-pub struct Cleaner {
-    tracker: Arc<TransactionTracker>,
-    interval: Duration,
-    stop: Arc<tokio::sync::Notify>,
-}
-
-impl Cleaner {
-    pub const fn new(
-        tracker: Arc<TransactionTracker>,
-        interval: Duration,
-        stop: Arc<tokio::sync::Notify>,
-    ) -> Self {
-        Self {
-            tracker,
-            interval,
-            stop,
-        }
-    }
-
-    pub async fn run(self) {
-        tracing::debug!("Transaction tracker cleaner started");
-        loop {
-            tokio::select! {
-                () = self.stop.notified() => break,
-                () = tokio::time::sleep(self.interval) => {
-                    self.tracker.cleanup(Instant::now());
-                }
+        state.complete(self.xid, now);
+        self.tracker.prune_expired(&mut state, now);
+        while state.entries.len() > self.tracker.trim_limit {
+            if !state.evict_oldest_completion() {
+                break;
             }
         }
     }
@@ -331,228 +137,112 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_transaction() {
-        let mut transaction = Transaction::in_progress(1);
-        assert_eq!(transaction.xid, 1);
-        assert!(matches!(transaction.state, TransactionState::InProgress));
+    fn detects_active_and_completed_duplicates_only_on_the_same_connection() {
+        let tracker = TransactionTracker::new();
+        let active = tracker.start(42).expect("start call");
+        assert!(tracker.start(42).is_none());
+        drop(active);
+        assert!(tracker.start(42).is_none());
 
-        let now = Instant::now();
-        transaction.complete(now);
-        assert!(matches!(transaction.state, TransactionState::Completed(_)));
-
-        let max_age = Duration::new(1, 0);
-        assert!(!transaction.is_stale(now, max_age));
-        assert!(transaction.is_stale(now + max_age + Duration::new(1, 0), max_age));
+        let other_connection = TransactionTracker::new();
+        let _independent = other_connection.start(42).expect("different connection");
     }
 
     #[test]
-    fn test_client_transactions() {
-        let now = Instant::now();
-        let mut client_transactions = ClientTransactions::new(now, 100, 1000);
-
-        assert_eq!(client_transactions.transactions.len(), 0);
-        assert!(client_transactions.last_active.elapsed() < Duration::new(1, 0));
-
-        client_transactions.add_transaction(1, now).unwrap();
-        assert_eq!(client_transactions.transactions.len(), 1);
-        assert_eq!(client_transactions.transactions[0].xid, 1);
-
-        client_transactions.complete_transaction(1, now);
-        assert_eq!(
-            client_transactions.transactions[0].state,
-            TransactionState::Completed(now)
-        );
-
-        client_transactions.remove_old_transactions(now + Duration::new(2, 0), Duration::new(1, 0));
-        assert_eq!(client_transactions.transactions.len(), 0);
-    }
-
-    #[test]
-    fn out_of_order_transactions() {
-        let now = Instant::now();
-        let mut client_transactions = ClientTransactions::new(now, 100, 1000);
-
-        client_transactions.add_transaction(9, now).unwrap();
-        client_transactions.add_transaction(1, now).unwrap();
-        assert_eq!(collect_xids(&client_transactions)[..], [1, 9]);
-        client_transactions.add_transaction(5, now).unwrap();
-        assert_eq!(collect_xids(&client_transactions)[..], [1, 5, 9]);
-        client_transactions.add_transaction(2, now).unwrap();
-        assert_eq!(collect_xids(&client_transactions)[..], [1, 2, 5, 9]);
-    }
-
-    fn collect_xids(client: &ClientTransactions) -> Vec<u32> {
-        client.transactions.iter().map(|t| t.xid).collect()
-    }
-
-    #[test]
-    fn test_client_transactions_stale() {
-        let now = Instant::now();
-        let mut client_transactions = ClientTransactions::new(now, 100, 1000);
-
-        client_transactions.add_transaction(1, now).unwrap();
-        client_transactions.add_transaction(2, now).unwrap();
-        client_transactions.complete_transaction(2, now);
-
-        assert_eq!(client_transactions.transactions.len(), 2);
-        assert_eq!(client_transactions.transactions[0].xid, 1);
-        assert_eq!(client_transactions.transactions[1].xid, 2);
-        assert_eq!(
-            client_transactions.transactions[0].state,
-            TransactionState::InProgress
-        );
-        assert_eq!(
-            client_transactions.transactions[1].state,
-            TransactionState::Completed(now)
-        );
-
-        client_transactions.remove_old_transactions(now + Duration::new(2, 0), Duration::new(1, 0));
-        assert_eq!(client_transactions.transactions.len(), 2);
-
-        client_transactions.complete_transaction(1, now);
-        assert_eq!(
-            client_transactions.transactions[0].state,
-            TransactionState::Completed(now)
-        );
-        assert_eq!(
-            client_transactions.transactions[1].state,
-            TransactionState::Completed(now)
-        );
-        client_transactions.remove_old_transactions(now + Duration::new(2, 0), Duration::new(1, 0));
-
-        assert_eq!(client_transactions.transactions.len(), 0);
-    }
-
-    #[test]
-    fn too_many_transactions() {
-        let now = Instant::now();
-        let mut client_transactions = ClientTransactions::new(now, 2, 1000);
-
-        client_transactions.add_transaction(1, now).unwrap();
-        client_transactions.add_transaction(2, now).unwrap();
-        assert_eq!(
-            client_transactions.add_transaction(3, now).unwrap_err(),
-            TransactionError::TooManyRequests
-        );
-    }
-
-    #[test]
-    fn already_exists() {
-        let now = Instant::now();
-        let mut client_transactions = ClientTransactions::new(now, 100, 1000);
-
-        client_transactions.add_transaction(1, now).unwrap();
-        assert_eq!(
-            client_transactions.add_transaction(1, now).unwrap_err(),
-            TransactionError::AlreadyExists
-        );
-    }
-
-    #[test]
-    fn trim_limit() {
-        let now = Instant::now();
-        let mut client_transactions = ClientTransactions::new(now, 1, 2);
-
-        client_transactions.add_transaction(1, now).unwrap();
-        client_transactions.complete_transaction(1, now);
-
-        client_transactions.add_transaction(2, now).unwrap();
-        client_transactions.complete_transaction(2, now);
-        assert_eq!(collect_xids(&client_transactions)[..], [1, 2]);
-
-        client_transactions.add_transaction(3, now).unwrap();
-        assert_eq!(collect_xids(&client_transactions)[..], [2, 3]);
-        client_transactions.complete_transaction(3, now);
-
-        client_transactions.add_transaction(4, now).unwrap();
-        assert_eq!(collect_xids(&client_transactions)[..], [3, 4]);
-    }
-
-    #[test]
-    fn test_transaction_tracker() {
-        let tracker = TransactionTracker::new(Duration::new(1, 0), 100, 1000);
-        let now = Instant::now();
-
-        let transaction = tracker.start_transaction("client1", 1, now).unwrap();
-        assert_eq!(
-            tracker.start_transaction("client1", 1, now).unwrap_err(),
-            TransactionError::AlreadyExists
-        );
-        assert_eq!(transaction.xid, 1);
-
-        {
-            let tracker_lock = tracker.transactions.read().unwrap();
-            assert_eq!(tracker_lock.len(), 1);
-            let client = tracker_lock.get("client1").unwrap();
-            let client = client.lock().unwrap();
-            assert_eq!(client.transactions.len(), 1);
-            assert_eq!(client.transactions[0].xid, 1);
-            assert_eq!(client.last_active, now);
-            assert_eq!(client.transactions[0].state, TransactionState::InProgress);
-        };
-
-        drop(transaction);
-
-        {
-            let tracker_lock = tracker.transactions.read().unwrap();
-            assert_eq!(tracker_lock.len(), 1);
-            let client = tracker_lock.get("client1").unwrap();
-            let client = client.lock().unwrap();
-            assert_eq!(client.transactions.len(), 1);
-            assert_eq!(client.transactions[0].xid, 1);
-            assert!(client.last_active >= now);
-            assert!(matches!(
-                client.transactions[0].state,
-                TransactionState::Completed(_)
-            ));
+    fn trims_pre_wrap_completions_before_newly_wrapped_xids() {
+        let tracker = TransactionTracker::with_config(DEFAULT_RETENTION_PERIOD, 4);
+        let _active = tracker.start(u32::MAX - 2).expect("keep the call active");
+        for xid in [u32::MAX - 1, u32::MAX, 0, 1, 2] {
+            drop(tracker.start(xid).expect("start new call"));
         }
+
+        for xid in [u32::MAX - 2, 0, 1, 2] {
+            assert!(tracker.start(xid).is_none(), "XID {xid} should be retained");
+        }
+        let _first = tracker
+            .start(u32::MAX - 1)
+            .expect("oldest completion trimmed");
+        let _second = tracker
+            .start(u32::MAX)
+            .expect("next oldest completion trimmed");
     }
 
     #[test]
-    fn test_cleanup() {
-        let tracker = TransactionTracker::new(Duration::new(1, 0), 100, 1000);
-        let now = Instant::now();
+    fn accepts_expired_duplicate_without_an_intervening_completion() {
+        let retention = Duration::from_millis(1);
+        let tracker = TransactionTracker::with_config(retention, 8);
+        let xid = 42;
+        drop(tracker.start(xid).expect("start call"));
+        let completed_at = Instant::now()
+            .checked_sub(retention * 2)
+            .expect("earlier instant");
+        tracker
+            .state
+            .lock()
+            .expect("lock is poisoned")
+            .entries
+            .insert(xid, TransactionStatus::Completed(completed_at));
 
-        let transaction1 = tracker.start_transaction("client1", 1, now).unwrap();
-        let transaction2 = tracker.start_transaction("client1", 2, now).unwrap();
+        let _retransmission = tracker.start(xid).expect("expired XID can be reused");
+    }
 
-        tracker.cleanup(now + Duration::new(2, 0));
-
-        {
-            let tracker_lock = tracker.transactions.read().unwrap();
-            assert_eq!(tracker_lock.len(), 1);
-            let client = tracker_lock.get("client1").unwrap();
-            let client = client.lock().unwrap();
-            assert_eq!(client.transactions.len(), 2);
-        };
-
-        tracker.cleanup(now + Duration::new(3, 0));
-
-        {
-            let tracker_lock = tracker.transactions.read().unwrap();
-            assert_eq!(tracker_lock.len(), 1);
-        };
-
-        drop(transaction1);
-        let now = Instant::now(); // drop updates the time
-
-        tracker.cleanup(now + Duration::new(4, 0));
-
-        {
-            let tracker_lock = tracker.transactions.read().unwrap();
-            assert_eq!(tracker_lock.len(), 1);
-            let client = tracker_lock.get("client1").unwrap();
-            let client = client.lock().unwrap();
-            assert_eq!(client.transactions.len(), 1);
-        };
-        drop(transaction2);
-        let now = Instant::now(); // drop updates the time
-
-        tracker.cleanup(now + Duration::new(5, 0));
-
-        {
-            let tracker_lock = tracker.transactions.read().unwrap();
-            assert_eq!(tracker_lock.len(), 0);
+    #[test]
+    fn prunes_expired_prefix_in_completion_order() {
+        let retention = Duration::from_secs(1);
+        let tracker = TransactionTracker::with_config(retention, 8);
+        let mut state = tracker.state.lock().expect("lock is poisoned");
+        let earlier = Instant::now();
+        let later = earlier + retention * 2;
+        for (xid, at) in [(7, earlier), (2, later), (1, earlier)] {
+            state.entries.insert(xid, TransactionStatus::InProgress);
+            state.complete(xid, at);
         }
+
+        tracker.prune_expired(&mut state, later);
+        assert!(!state.entries.contains_key(&7));
+        assert_eq!(state.completed_order, [2, 1]);
+        assert_eq!(state.completed_at(1), later);
+        tracker.prune_expired(&mut state, later + retention);
+        assert_eq!(state.completed_order, [2, 1]);
+        tracker.prune_expired(&mut state, later + retention * 2);
+        assert!(state.entries.is_empty());
+        assert!(state.completed_order.is_empty());
+    }
+
+    #[test]
+    fn completes_and_trims_xid_when_handler_panics() {
+        let tracker = TransactionTracker::with_config(DEFAULT_RETENTION_PERIOD, 2);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = tracker.start(10).expect("start panicked call");
+            panic!("simulated handler panic");
+        }));
+        assert!(result.is_err());
+
+        // Still deduplicated immediately after panic, but recorded as completed so it trims.
+        assert!(tracker.start(10).is_none());
+        drop(tracker.start(11).expect("start second call"));
+        drop(tracker.start(12).expect("start third call"));
+
+        let _reused = tracker
+            .start(10)
+            .expect("panicked XID should be trimmed as a completed entry");
+    }
+
+    #[test]
+    fn skips_cleanup_during_unwind_when_lock_is_poisoned() {
+        let tracker = TransactionTracker::new();
+        let guard = tracker.start(1).expect("start call");
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _locked = tracker.state.lock().expect("acquire state lock");
+            panic!("poison tracker lock");
+        }));
+        assert!(tracker.state.is_poisoned());
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard;
+            panic!("unwind with poisoned tracker");
+        }));
+        assert!(result.is_err());
     }
 }

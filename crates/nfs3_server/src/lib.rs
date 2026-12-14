@@ -36,8 +36,34 @@ pub use nfs3_types;
 #[doc(hidden)]
 #[cfg(feature = "__test_reexports")]
 pub mod test_reexports {
-    pub use crate::context::RPCContext;
-    pub use crate::transaction_tracker::TransactionTracker;
+    use std::sync::Arc;
+
+    use derive_where::derive_where;
+
+    use crate::vfs::NfsFileSystem;
+
+    /// Opaque connection context for integration tests.
+    #[derive_where(Clone, Debug)]
+    pub struct RPCContext<T: NfsFileSystem>(crate::context::RPCContext<T>);
+
+    impl<T: NfsFileSystem + 'static> RPCContext<T> {
+        /// Builds a loopback connection context for tests.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if querying FSINFO or validating the export path fails.
+        pub async fn test_ctx(export_name: &str, vfs: Arc<T>) -> std::io::Result<Self> {
+            crate::context::RPCContext::test_ctx(export_name, vfs)
+                .await
+                .map(Self)
+        }
+
+        /// Returns the wire handle for the root directory.
+        #[must_use]
+        pub fn root_dir(&self) -> nfs3_types::nfs3::nfs_fh3 {
+            self.0.root_dir()
+        }
+    }
 
     pub async fn process_socket<IO, T>(
         socket: IO,
@@ -45,8 +71,8 @@ pub mod test_reexports {
     ) -> Result<(), anyhow::Error>
     where
         IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static,
-        T: crate::vfs::NfsFileSystem + 'static,
+        T: NfsFileSystem + 'static,
     {
-        crate::tcp::process_socket(socket, context, None).await
+        crate::tcp::process_socket(socket, context.0, None).await
     }
 }
